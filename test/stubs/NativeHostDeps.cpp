@@ -63,10 +63,28 @@ GsmController& Core::getGSM() {
     return gsm;
 }
 
-void Core::setTriggerRuntime(uint8_t, bool) {}
-void Core::setTempTriggerRuntime(uint8_t, bool) {}
-bool Core::setBatterySaverRuntime(bool) { return true; }
-bool Core::setThermostatRuntime(bool) { return true; }
+void Core::setTriggerRuntime(uint8_t index, bool en) {
+    if (index < Limits::MAX_TRIGGERS) CoreRuntimeTestProbe::inputTrigger[index] = en;
+}
+void Core::setTempTriggerRuntime(uint8_t index, bool en) {
+    if (index < Limits::MAX_TRIGGERS) CoreRuntimeTestProbe::tempTrigger[index] = en;
+}
+bool Core::setBatterySaverRuntime(bool en) {
+    CoreRuntimeTestProbe::batterySaver = en;
+    return true;
+}
+bool Core::setThermostatRuntime(bool en) {
+    CoreRuntimeTestProbe::thermostat = en;
+    return true;
+}
+bool Core::getTriggerRuntime(uint8_t index) const {
+    return index < Limits::MAX_TRIGGERS && CoreRuntimeTestProbe::inputTrigger[index];
+}
+bool Core::getTempTriggerRuntime(uint8_t index) const {
+    return index < Limits::MAX_TRIGGERS && CoreRuntimeTestProbe::tempTrigger[index];
+}
+bool Core::getBatterySaverRuntime() const { return CoreRuntimeTestProbe::batterySaver; }
+bool Core::getThermostatRuntime() const { return CoreRuntimeTestProbe::thermostat; }
 bool Core::getBatterySaverAllowed() const { return true; }
 bool Core::getThermostatAllowed() const { return true; }
 

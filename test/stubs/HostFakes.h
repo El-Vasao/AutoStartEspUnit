@@ -71,6 +71,20 @@ struct TimeTestProbe {
     }
 };
 
+struct CoreRuntimeTestProbe {
+    static inline bool thermostat = false;
+    static inline bool batterySaver = false;
+    static inline bool inputTrigger[Limits::MAX_TRIGGERS]{};
+    static inline bool tempTrigger[Limits::MAX_TRIGGERS]{};
+
+    static void reset() {
+        thermostat = false;
+        batterySaver = false;
+        memset(inputTrigger, 0, sizeof inputTrigger);
+        memset(tempTrigger, 0, sizeof tempTrigger);
+    }
+};
+
 struct CoreTestProbe {
     static inline bool engineRunning = false;
 };
