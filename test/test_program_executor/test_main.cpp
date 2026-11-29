@@ -685,6 +685,76 @@ static void test_call_and_sms_owner_results_finish_program() {
     TEST_ASSERT_TRUE(test_log::contains("SMS_OWNER failed"));
 }
 
+static void test_invalid_refs_and_unknown_actions_fail_closed() {
+    const ActionId relayActions[] = {
+        ActionId::RELAY_ON,
+        ActionId::RELAY_OFF,
+        ActionId::RELAY_TOGGLE,
+        ActionId::RELAY_PULSE_ON_OFF_ON,
+        ActionId::RELAY_PULSE_OFF_ON_OFF,
+    };
+    for (ActionId action : relayActions) {
+        const CompiledStep s = step(action, 99, 0);
+        ProgramTestFeed::set(&s, 1, "invalid-relay");
+        (void)exec().start(1);
+        TEST_ASSERT_FALSE(exec().isRunning());
+        TEST_ASSERT_TRUE(core.getErrorManager().isActive(ErrorCode::PROGRAM_INVALID_REF));
+        resetScenario();
+    }
+
+    const ActionId inputActions[] = {
+        ActionId::INPUT_ENABLE,
+        ActionId::INPUT_DISABLE,
+    };
+    for (ActionId action : inputActions) {
+        CompiledStep s = step(action, 0, 0);
+        s.input_id = 99;
+        ProgramTestFeed::set(&s, 1, "invalid-input");
+        (void)exec().start(1);
+        TEST_ASSERT_FALSE(exec().isRunning());
+        TEST_ASSERT_TRUE(core.getErrorManager().isActive(ErrorCode::PROGRAM_INVALID_REF));
+        resetScenario();
+    }
+
+    {
+        CompiledStep s = step(ActionId::INPUT_TRIGGER_ENABLE, 0, 0);
+        s.input_trigger_id = 99;
+        ProgramTestFeed::set(&s, 1, "invalid-input-trigger");
+        (void)exec().start(1);
+        TEST_ASSERT_FALSE(exec().isRunning());
+        TEST_ASSERT_TRUE(core.getErrorManager().isActive(ErrorCode::PROGRAM_INVALID_REF));
+        resetScenario();
+    }
+
+    {
+        CompiledStep s = step(ActionId::TEMP_TRIGGER_ENABLE, 0, 0);
+        s.temp_trigger_id = 99;
+        ProgramTestFeed::set(&s, 1, "invalid-temp-trigger");
+        (void)exec().start(1);
+        TEST_ASSERT_FALSE(exec().isRunning());
+        TEST_ASSERT_TRUE(core.getErrorManager().isActive(ErrorCode::PROGRAM_INVALID_REF));
+        resetScenario();
+    }
+
+    {
+        CompiledStep sms = step(ActionId::SMS_OWNER, 0, 0);
+        sms.message[0] = '\0';
+        ProgramTestFeed::set(&sms, 1, "empty-sms");
+        (void)exec().start(1);
+        TEST_ASSERT_FALSE(exec().isRunning());
+        TEST_ASSERT_TRUE(core.getErrorManager().isActive(ErrorCode::PROGRAM_INVALID_REF));
+        resetScenario();
+    }
+
+    {
+        const CompiledStep s = step(ActionId::UNKNOWN, 0, 0);
+        ProgramTestFeed::set(&s, 1, "unknown-action");
+        (void)exec().start(1);
+        TEST_ASSERT_FALSE(exec().isRunning());
+        TEST_ASSERT_TRUE(core.getErrorManager().isActive(ErrorCode::PROGRAM_INVALID_REF));
+    }
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_steps_run_in_order_then_finish);
@@ -709,5 +779,6 @@ int main(int, char**) {
     RUN_TEST(test_engine_start_safety_cut_when_starter_relay_drops);
     RUN_TEST(test_update_without_step_table_aborts);
     RUN_TEST(test_call_and_sms_owner_results_finish_program);
+    RUN_TEST(test_invalid_refs_and_unknown_actions_fail_closed);
     return UNITY_END();
 }
