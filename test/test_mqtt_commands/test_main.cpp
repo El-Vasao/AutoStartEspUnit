@@ -94,6 +94,11 @@ bool startProgramFail(void*, uint8_t) {
     return false;
 }
 
+bool startProgramNoRun(void*, uint8_t) {
+    g_starts++;
+    return true;
+}
+
 void stopProgram(void*) {
     g_stops++;
     ProgramExecutorTestFlags::set(false, false);
@@ -962,6 +967,7 @@ static void test_program_lifecycle_replies() {
     MqttClientTestAccess::tick(*g_mqtt);
     TEST_ASSERT_TRUE(g_net->tx.empty());
     MqttClient::onProgramLifecycleThunk(nullptr, 1, true);
+    MqttClient::onProgramLifecycleThunk(g_mqtt, 99, true);
 
     acceptRun("act2", 1);
     dispatch();
@@ -1039,6 +1045,116 @@ static void test_drain_busy_and_clear_helpers() {
     TEST_ASSERT_FALSE(MqttClientTestAccess::ringUsed(*g_mqtt, "q1"));
 }
 
+static void test_lifecycle_preempted_slot_replies_both_ids() {
+    acceptRun("old2", 2);
+    dispatch();
+    acceptRun("mid3", 3);
+    dispatch();
+    TEST_ASSERT_TRUE(MqttClientTestAccess::activeIs(*g_mqtt, "mid3"));
+
+    clearTx();
+    g_mqtt->onProgramLifecycle(3, true);
+    MqttClientTestAccess::tick(*g_mqtt);
+    TEST_ASSERT_TRUE(txHas(thin("old2", MqttCmd::CODE_INTERNAL).c_str()));
+    ackReply();
+
+    MqttClientTestAccess::flush(*g_mqtt);
+    MqttClientTestAccess::tick(*g_mqtt);
+    TEST_ASSERT_TRUE(txHas(thin("mid3", MqttCmd::CODE_OK).c_str()));
+    ackReply();
+    TEST_ASSERT_FALSE(MqttClientTestAccess::activeIs(*g_mqtt, "mid3"));
+}
+
+static void test_second_preemption_and_stop_preempted() {
+    acceptRun("old2", 2);
+    dispatch();
+    acceptRun("mid3", 3);
+    dispatch();
+    acceptRun("new4", 4);
+    dispatch();
+    TEST_ASSERT_TRUE(MqttClientTestAccess::activeIs(*g_mqtt, "new4"));
+
+    MqttClientTestAccess::tick(*g_mqtt);
+    TEST_ASSERT_TRUE(txHas(thin("old2", MqttCmd::CODE_INTERNAL).c_str()));
+    ackReply();
+
+    clearTx();
+    ingest("{\"id\":\"sp3\",\"cmd\":\"stop\"}");
+    ackReply();
+    clearTx();
+    dispatch();
+    MqttClientTestAccess::tick(*g_mqtt);
+    TEST_ASSERT_TRUE(txHas(thin("mid3", MqttCmd::CODE_INTERNAL).c_str()));
+    ackReply();
+
+    MqttClientTestAccess::flush(*g_mqtt);
+    MqttClientTestAccess::tick(*g_mqtt);
+    TEST_ASSERT_TRUE(txHas(thin("sp3", MqttCmd::CODE_OK).c_str()));
+    ackReply();
+}
+
+static void test_started_without_executor_run_replies_preempted() {
+    g_ports.control.startProgram = startProgramNoRun;
+    acceptRun("old2", 2);
+    dispatch();
+    acceptRun("mid3", 3);
+    dispatch();
+
+    MqttClientTestAccess::tick(*g_mqtt);
+    TEST_ASSERT_TRUE(txHas(thin("old2", MqttCmd::CODE_INTERNAL).c_str()));
+    ackReply();
+    TEST_ASSERT_TRUE(MqttClientTestAccess::activeIs(*g_mqtt, "mid3"));
+}
+
+static void test_dispatch_default_kinds() {
+    MqttCommand c;
+    strcpy(c.id, "sd");
+    c.kind = MqttCommandKind::Set;
+    c.setName = static_cast<MqttSetName>(255);
+    c.hasEnabled = true;
+    clearTx();
+    MqttClientTestAccess::dispatch(*g_mqtt, c);
+    MqttClientTestAccess::tick(*g_mqtt);
+    TEST_ASSERT_TRUE(txHas(thin("sd", MqttCmd::CODE_BAD_REQUEST).c_str()));
+    ackReply();
+
+    c = MqttCommand{};
+    strcpy(c.id, "ud");
+    c.kind = static_cast<MqttCommandKind>(255);
+    clearTx();
+    MqttClientTestAccess::dispatch(*g_mqtt, c);
+    MqttClientTestAccess::tick(*g_mqtt);
+    TEST_ASSERT_TRUE(txHas(thin("ud", MqttCmd::CODE_BAD_REQUEST).c_str()));
+    ackReply();
+}
+
+static void test_thin_failure_and_stage_queue_full() {
+    MqttClientTestAccess::setTopicReply(*g_mqtt, "");
+    g_mqtt->setCtrlPlaneBusy([](void*) { return true; }, nullptr);
+    for (int i = 0; i < MqttCmd::PENDING_REPLY_DEPTH; i++) {
+        char id[8];
+        snprintf(id, sizeof(id), "p%d", i);
+        TEST_ASSERT_TRUE(MqttClientTestAccess::stageThin(*g_mqtt, id, MqttCmd::CODE_OK));
+    }
+    g_mqtt->setCtrlPlaneBusy(nullptr, nullptr);
+    TEST_ASSERT_FALSE(MqttClientTestAccess::stageThin(*g_mqtt, "p5", MqttCmd::CODE_OK));
+    TEST_ASSERT_EQUAL_UINT8(MqttCmd::PENDING_REPLY_DEPTH, MqttClientTestAccess::pendingCount(*g_mqtt));
+
+    MqttClientTestAccess::setTopicReply(*g_mqtt, "dev/reply");
+    for (int i = 0; i < MqttCmd::PENDING_REPLY_DEPTH; i++) {
+        char id[8];
+        snprintf(id, sizeof(id), "p%d", i);
+        MqttClientTestAccess::flush(*g_mqtt);
+        MqttClientTestAccess::tick(*g_mqtt);
+        TEST_ASSERT_TRUE(txHas(thin(id, MqttCmd::CODE_OK).c_str()));
+        ackReply();
+    }
+    TEST_ASSERT_EQUAL_UINT8(0, MqttClientTestAccess::pendingCount(*g_mqtt));
+
+    MqttClientTestAccess::fsm(*g_mqtt).abortLocal("test");
+    TEST_ASSERT_FALSE(MqttClientTestAccess::publishThin(*g_mqtt, "z", MqttCmd::CODE_OK));
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_preempt_run_final_reply_uses_old_id);
@@ -1058,5 +1174,10 @@ int main(int, char**) {
     RUN_TEST(test_publish_thin_reply_queue_guard);
     RUN_TEST(test_flush_pending_body_success);
     RUN_TEST(test_drain_busy_and_clear_helpers);
+    RUN_TEST(test_lifecycle_preempted_slot_replies_both_ids);
+    RUN_TEST(test_second_preemption_and_stop_preempted);
+    RUN_TEST(test_started_without_executor_run_replies_preempted);
+    RUN_TEST(test_dispatch_default_kinds);
+    RUN_TEST(test_thin_failure_and_stage_queue_full);
     return UNITY_END();
 }
