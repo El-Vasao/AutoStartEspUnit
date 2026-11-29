@@ -36,6 +36,32 @@ struct GsmFsmTestAccess {
     static void rx(GsmController& gsm, const char* line) { gsm.onRxLine(line); }
     static void urc(GsmController& gsm, const char* line) { gsm.handleUrc(line); }
     static void awaitLine(GsmController& gsm, const char* line) { gsm.handleAwaitLine(line); }
+    static void update(GsmController& gsm) { gsm.update(); }
+    static void setState(GsmController& gsm, GsmState state) {
+        gsm._state = state;
+        gsm._stateStartTime = millis();
+        gsm._lastCommandTime = 0;
+        gsm._retryCount = 0;
+        gsm.resetAwait();
+    }
+    static bool enqueueAt(GsmController& gsm, const char* cmd, uint8_t mask, uint32_t timeoutMs = 100) {
+        AtSession::Request r{};
+        r.cmd = cmd;
+        r.timeoutMs = timeoutMs;
+        r.expectMask = mask;
+        return gsm._stack.at.enqueue(r);
+    }
+    static void atLine(GsmController& gsm, const char* line) { gsm._stack.at.onLine(line); }
+    static void atByte(GsmController& gsm, char c) { gsm._stack.at.onByte(c); }
+    static void setVoicePhase(GsmController& gsm, GsmController::VoicePhase phase) {
+        gsm._voicePhase = phase;
+    }
+    static bool voicePromptSeen(const GsmController& gsm) { return gsm._voicePromptSeen; }
+    static uint32_t stallFingerprint(const GsmController& gsm) { return gsm.gsmStallFingerprint(); }
+    static void logStall(GsmController& gsm, uint32_t now) { gsm.gsmMaybeLogStallWatchdog(now); }
+    static void absorb(GsmController& gsm, const AtSession::Result& r) {
+        gsm.gsmAbsorbAtSessionResult(r);
+    }
 
     using AwaitKind = GsmController::AwaitKind;
     static void beginAwait(GsmController& gsm, AwaitKind kind, uint32_t timeoutMs) {
@@ -71,6 +97,36 @@ struct GsmFsmTestAccess {
     static uint8_t attachProbeStep(const GsmController& gsm) { return gsm._attachProbeStep; }
     static bool apnMatchesApplied(const GsmController& gsm) { return gsm.apnMatchesApplied_(); }
     static void clearAppliedApn(GsmController& gsm) { gsm.clearAppliedApn_(); }
+    static void setReattachRequested(GsmController& gsm, bool v) { gsm._reattachRequested = v; }
+    static bool reattachRequested(const GsmController& gsm) { return gsm._reattachRequested; }
+    static void setReattachCooldown(GsmController& gsm, uint32_t v) { gsm._reattachCooldownUntilMs = v; }
+    static void setReattachBackoffStep(GsmController& gsm, uint8_t v) { gsm._reattachBackoffStep = v; }
+    static void setPdpDeactSeen(GsmController& gsm, bool v) { gsm._pdpDeactSeen = v; }
+    static bool pdpDeactSeen(const GsmController& gsm) { return gsm._pdpDeactSeen; }
+    static void setClosedSeen(GsmController& gsm, bool v) { gsm._closedSeen = v; }
+    static void setApnAppliedValid(GsmController& gsm, bool v) { gsm._apnAppliedValid = v; }
+    static void setLastDiagMs(GsmController& gsm, uint32_t v) { gsm._lastDiagMs = v; }
+    static void setLastOperatorMs(GsmController& gsm, uint32_t v) { gsm._lastOperatorMs = v; }
+    static void setUserRebootRequested(GsmController& gsm, bool v) { gsm._userRebootRequested = v; }
+    static bool userRebootRequested(const GsmController& gsm) { return gsm._userRebootRequested; }
+    static uint8_t rebootStep(const GsmController& gsm) { return gsm._rebootStep; }
+    static void setRebootStep(GsmController& gsm, uint8_t v) { gsm._rebootStep = v; }
+    static bool mqttHardDropPending(const GsmController& gsm) { return gsm._mqttHardDropPending; }
+    static void setRecoveryLevel(GsmController& gsm, uint8_t v) { gsm._recoveryLevel = v; }
+    static uint8_t recoveryLevel(const GsmController& gsm) { return gsm._recoveryLevel; }
+    static void setCooldownUntil(GsmController& gsm, uint32_t v) { gsm._cooldownUntilMs = v; }
+    static uint32_t cooldownUntil(const GsmController& gsm) { return gsm._cooldownUntilMs; }
+    static void setRestartPending(GsmController& gsm, bool v) { gsm._restartPending = v; }
+    static bool restartPending(const GsmController& gsm) { return gsm._restartPending; }
+    static void setErrorRecoveryCycles(GsmController& gsm, uint8_t v) { gsm._errorRecoveryCycles = v; }
+    static uint8_t errorRecoveryCycles(const GsmController& gsm) { return gsm._errorRecoveryCycles; }
+    static void setBringupStartMs(GsmController& gsm, uint32_t v) { gsm._bringupStartMs = v; }
+    static void setErrorRecoveryCmdPending(GsmController& gsm, bool v) {
+        gsm._errorRecoveryCmdPending = v;
+    }
+    static bool errorRecoveryCmdPending(const GsmController& gsm) {
+        return gsm._errorRecoveryCmdPending;
+    }
     static bool pdpDeact(const GsmController& gsm) { return gsm._pdpDeactSeen; }
     static bool closedSeen(const GsmController& gsm) { return gsm._closedSeen; }
     static const char* cclkSnap(const GsmController& gsm) { return gsm._cclkSnap; }
@@ -764,6 +820,362 @@ static void test_gprs_attach_and_getip_failures() {
     }
 }
 
+static void test_update_dispatches_all_states() {
+    const GsmState states[] = {
+        GsmState::IDLE,
+        GsmState::INIT,
+        GsmState::REGISTERING,
+        GsmState::GPRS_SETUP,
+        GsmState::GPRS_ATTACH,
+        GsmState::GPRS_GETIP,
+        GsmState::READY,
+        GsmState::ERROR,
+    };
+    for (GsmState state : states) {
+        GsmController gsm;
+        GsmFsmTestAccess::setState(gsm, state);
+        GsmFsmTestAccess::update(gsm);
+        TEST_ASSERT_EQUAL_INT((int)state, (int)GsmFsmTestAccess::state(gsm));
+    }
+}
+
+static void test_update_drains_at_result_and_prompt() {
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::setState(gsm, GsmState::IDLE);
+        TEST_ASSERT_TRUE(GsmFsmTestAccess::enqueueAt(
+            gsm, "AT", atExpectMask(AtSession::Expect::Ok)));
+        GsmFsmTestAccess::update(gsm);
+        GsmFsmTestAccess::atLine(gsm, "OK");
+        GsmFsmTestAccess::update(gsm);
+        TEST_ASSERT_TRUE(GsmFsmTestAccess::awaitOk(gsm));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::setState(gsm, GsmState::IDLE);
+        TEST_ASSERT_TRUE(GsmFsmTestAccess::enqueueAt(
+            gsm, "AT", atExpectMask(AtSession::Expect::Ok)));
+        GsmFsmTestAccess::update(gsm);
+        GsmFsmTestAccess::atLine(gsm, "ERROR");
+        GsmFsmTestAccess::update(gsm);
+        TEST_ASSERT_TRUE(GsmFsmTestAccess::awaitError(gsm));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::setState(gsm, GsmState::IDLE);
+        TEST_ASSERT_TRUE(GsmFsmTestAccess::enqueueAt(
+            gsm, "AT", atExpectMask(AtSession::Expect::Ok), 1));
+        GsmFsmTestAccess::update(gsm);
+        test_clock::advance(2);
+        GsmFsmTestAccess::update(gsm);
+        TEST_ASSERT_TRUE(GsmFsmTestAccess::awaitError(gsm));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::setState(gsm, GsmState::IDLE);
+        GsmFsmTestAccess::setVoicePhase(gsm, GsmController::VoicePhase::CmgsWaitPrompt);
+        TEST_ASSERT_TRUE(GsmFsmTestAccess::enqueueAt(
+            gsm, "AT+CMGS=\"1\"",
+            (uint8_t)(atExpectMask(AtSession::Expect::Prompt) | atExpectMask(AtSession::Expect::Ok))));
+        GsmFsmTestAccess::update(gsm);
+        GsmFsmTestAccess::atByte(gsm, '>');
+        GsmFsmTestAccess::update(gsm);
+        TEST_ASSERT_TRUE(GsmFsmTestAccess::voicePromptSeen(gsm));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::setState(gsm, GsmState::IDLE);
+        GsmFsmTestAccess::setVoicePhase(gsm, GsmController::VoicePhase::CmgsWaitPrompt);
+        TEST_ASSERT_TRUE(GsmFsmTestAccess::enqueueAt(
+            gsm, "AT+CMGS=\"1\"",
+            (uint8_t)(atExpectMask(AtSession::Expect::Prompt) | atExpectMask(AtSession::Expect::Ok))));
+        GsmFsmTestAccess::update(gsm);
+        GsmFsmTestAccess::atLine(gsm, "ERROR");
+        GsmFsmTestAccess::update(gsm);
+        TEST_ASSERT_TRUE(GsmFsmTestAccess::awaitError(gsm));
+    }
+}
+
+static void test_absorb_result_and_stall_fingerprint() {
+    GsmController gsm;
+    AtSession::Result r{};
+
+    GsmFsmTestAccess::resetAwait(gsm);
+    r.ok = true;
+    GsmFsmTestAccess::absorb(gsm, r);
+    TEST_ASSERT_TRUE(GsmFsmTestAccess::awaitOk(gsm));
+
+    GsmFsmTestAccess::resetAwait(gsm);
+    r = AtSession::Result{};
+    r.error = true;
+    GsmFsmTestAccess::absorb(gsm, r);
+    TEST_ASSERT_TRUE(GsmFsmTestAccess::awaitError(gsm));
+
+    GsmFsmTestAccess::resetAwait(gsm);
+    r = AtSession::Result{};
+    r.timedOut = true;
+    GsmFsmTestAccess::absorb(gsm, r);
+    TEST_ASSERT_TRUE(GsmFsmTestAccess::awaitError(gsm));
+
+    GsmFsmTestAccess::setState(gsm, GsmState::INIT);
+    const uint32_t fp1 = GsmFsmTestAccess::stallFingerprint(gsm);
+    GsmFsmTestAccess::setAwaitOk(gsm, true);
+    const uint32_t fp2 = GsmFsmTestAccess::stallFingerprint(gsm);
+    TEST_ASSERT_NOT_EQUAL(fp1, fp2);
+    GsmFsmTestAccess::setAwaitOk(gsm, false);
+
+    test_log::clear();
+    GsmFsmTestAccess::logStall(gsm, millis());
+    test_clock::advance(Gsm::STALL_LOG_INTERVAL_MS + 1);
+    GsmFsmTestAccess::logStall(gsm, millis());
+    TEST_ASSERT_TRUE(test_log::contains("stall: state=INIT"));
+
+    auto logAwait = [&](GsmFsmTestAccess::AwaitKind kind, const char* awaitText) {
+        GsmFsmTestAccess::beginAwait(gsm, kind, 100);
+        test_log::clear();
+        GsmFsmTestAccess::logStall(gsm, millis());
+        test_clock::advance(Gsm::STALL_LOG_INTERVAL_MS + 1);
+        GsmFsmTestAccess::logStall(gsm, millis());
+        TEST_ASSERT_TRUE(test_log::contains(awaitText));
+    };
+    logAwait(GsmFsmTestAccess::AwaitKind::OK, "await=OK");
+    logAwait(GsmFsmTestAccess::AwaitKind::CREG, "await=CREG");
+    logAwait(GsmFsmTestAccess::AwaitKind::IP, "await=IP");
+}
+
+static void test_ready_reattach_apn_and_diagnostics() {
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::setState(gsm, GsmState::READY);
+        GsmFsmTestAccess::setReattachRequested(gsm, true);
+        GsmFsmTestAccess::setReattachCooldown(gsm, 0);
+        GsmFsmTestAccess::update(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmState::GPRS_ATTACH, (int)GsmFsmTestAccess::state(gsm));
+        TEST_ASSERT_FALSE(GsmFsmTestAccess::reattachRequested(gsm));
+        TEST_ASSERT_TRUE(test_log::contains("reconnect (ready)"));
+    }
+
+    {
+        GsmConfigGuard guard;
+        GsmController gsm;
+        GsmFsmTestAccess::setState(gsm, GsmState::READY);
+        GsmFsmTestAccess::setApnAppliedValid(gsm, true);
+        strlcpy(config.testBase().gsm.apn, "other", sizeof(config.testBase().gsm.apn));
+        GsmFsmTestAccess::update(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmState::GPRS_SETUP, (int)GsmFsmTestAccess::state(gsm));
+        TEST_ASSERT_TRUE(test_log::contains("APN config changed"));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::setState(gsm, GsmState::READY);
+        GsmFsmTestAccess::setPdpDeactSeen(gsm, true);
+        GsmFsmTestAccess::setReattachCooldown(gsm, millis() + 100000);
+        GsmFsmTestAccess::update(gsm);
+        TEST_ASSERT_FALSE(GsmFsmTestAccess::pdpDeactSeen(gsm));
+        TEST_ASSERT_TRUE(GsmFsmTestAccess::reattachRequested(gsm));
+        TEST_ASSERT_TRUE(test_log::contains("PDP DEACT seen"));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::setState(gsm, GsmState::READY);
+        GsmFsmTestAccess::setReattachCooldown(gsm, millis() + 100000);
+        for (int i = 0; i < Gsm::TCP_CLOSED_REATTACH_THRESHOLD; i++) {
+            GsmFsmTestAccess::setClosedSeen(gsm, true);
+            GsmFsmTestAccess::update(gsm);
+        }
+        TEST_ASSERT_FALSE(GsmFsmTestAccess::closedSeen(gsm));
+        TEST_ASSERT_TRUE(GsmFsmTestAccess::reattachRequested(gsm));
+        TEST_ASSERT_TRUE(test_log::contains("TCP CLOSED threshold reached"));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::setState(gsm, GsmState::READY);
+        GsmFsmTestAccess::setLastDiagMs(gsm, 0);
+        GsmFsmTestAccess::setLastOperatorMs(gsm, 0);
+        test_clock::advance(Gsm::READY_OPERATOR_INTERVAL_MS + 1);
+        Serial.clearTx();
+        GsmFsmTestAccess::update(gsm);
+        GsmFsmTestAccess::flushTx(gsm);
+        TEST_ASSERT_NOT_NULL(strstr(Serial.tx(), "AT+CSQ"));
+        GsmFsmTestAccess::acceptOk(gsm);
+        GsmFsmTestAccess::flushTx(gsm);
+        TEST_ASSERT_NOT_NULL(strstr(Serial.tx(), "AT+COPS?"));
+    }
+}
+
+static void test_ready_user_reboot_and_service_busy() {
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::setState(gsm, GsmState::READY);
+        GsmFsmTestAccess::setUserRebootRequested(gsm, true);
+        Serial.clearTx();
+        GsmFsmTestAccess::update(gsm);
+        TEST_ASSERT_TRUE(GsmFsmTestAccess::mqttHardDropPending(gsm));
+        TEST_ASSERT_EQUAL_UINT8(1, GsmFsmTestAccess::rebootStep(gsm));
+        GsmFsmTestAccess::flushTx(gsm);
+        TEST_ASSERT_NOT_NULL(strstr(Serial.tx(), "AT+SAPBR=0,1"));
+
+        GsmFsmTestAccess::acceptOk(gsm);
+        Serial.clearTx();
+        GsmFsmTestAccess::update(gsm);
+        GsmFsmTestAccess::flushTx(gsm);
+        TEST_ASSERT_NOT_NULL(strstr(Serial.tx(), "AT+CFUN=1,1"));
+        TEST_ASSERT_FALSE(GsmFsmTestAccess::userRebootRequested(gsm));
+        TEST_ASSERT_EQUAL_INT((int)GsmState::INIT, (int)GsmFsmTestAccess::state(gsm));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::setState(gsm, GsmState::READY);
+        GsmFsmTestAccess::setUserRebootRequested(gsm, true);
+        GsmFsmTestAccess::setRebootStep(gsm, 1);
+        Serial.clearTx();
+        GsmFsmTestAccess::update(gsm);
+        TEST_ASSERT_TRUE(GsmFsmTestAccess::userRebootRequested(gsm));
+        TEST_ASSERT_EQUAL_INT((int)GsmState::READY, (int)GsmFsmTestAccess::state(gsm));
+        TEST_ASSERT_NULL(strstr(Serial.tx(), "AT+CFUN=1,1"));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::setState(gsm, GsmState::READY);
+        GsmFsmTestAccess::setVoicePhase(gsm, GsmController::VoicePhase::CollectPassword);
+        GsmFsmTestAccess::setUserRebootRequested(gsm, true);
+        GsmFsmTestAccess::update(gsm);
+        TEST_ASSERT_TRUE(GsmFsmTestAccess::userRebootRequested(gsm));
+        TEST_ASSERT_EQUAL_INT((int)GsmState::READY, (int)GsmFsmTestAccess::state(gsm));
+    }
+}
+
+static void test_error_recovery_cooldown_levels_and_restart() {
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::setState(gsm, GsmState::ERROR);
+        GsmFsmTestAccess::setCooldownUntil(gsm, millis() + 1000);
+        GsmFsmTestAccess::update(gsm);
+        TEST_ASSERT_EQUAL_UINT8(0, GsmFsmTestAccess::recoveryLevel(gsm));
+        TEST_ASSERT_FALSE(GsmFsmTestAccess::restartPending(gsm));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::setState(gsm, GsmState::ERROR);
+        GsmFsmTestAccess::setCooldownUntil(gsm, 0);
+        GsmFsmTestAccess::setBringupStartMs(gsm, millis());
+        GsmFsmTestAccess::update(gsm);
+        TEST_ASSERT_EQUAL_UINT8(2, GsmFsmTestAccess::recoveryLevel(gsm));
+        TEST_ASSERT_TRUE(GsmFsmTestAccess::restartPending(gsm));
+        TEST_ASSERT_TRUE(test_log::contains("recovery (level 1)"));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::setState(gsm, GsmState::ERROR);
+        GsmFsmTestAccess::setCooldownUntil(gsm, 0);
+        GsmFsmTestAccess::setErrorRecoveryCycles(gsm, Gsm::ERROR_RECOVERY_MAX_CYCLES);
+        GsmFsmTestAccess::update(gsm);
+        TEST_ASSERT_TRUE(core.getErrorManager().isActive(ErrorCode::GSM_NO_RESPONSE));
+        TEST_ASSERT_EQUAL_UINT8(0, GsmFsmTestAccess::errorRecoveryCycles(gsm));
+        TEST_ASSERT_EQUAL_UINT8(1, GsmFsmTestAccess::recoveryLevel(gsm));
+        TEST_ASSERT_TRUE(GsmFsmTestAccess::restartPending(gsm));
+        TEST_ASSERT_TRUE(test_log::contains("recovery exhausted"));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::setState(gsm, GsmState::ERROR);
+        GsmFsmTestAccess::setCooldownUntil(gsm, 0);
+        GsmFsmTestAccess::setBringupStartMs(gsm, millis() - Gsm::BRINGUP_ESCALATE_MS - 1);
+        GsmFsmTestAccess::update(gsm);
+        TEST_ASSERT_TRUE(GsmFsmTestAccess::errorRecoveryCmdPending(gsm));
+        TEST_ASSERT_TRUE(test_log::contains("recovery (level 2)"));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::setState(gsm, GsmState::ERROR);
+        GsmFsmTestAccess::setCooldownUntil(gsm, 0);
+        GsmFsmTestAccess::setRecoveryLevel(gsm, 2);
+        GsmFsmTestAccess::setErrorRecoveryCmdPending(gsm, true);
+        TEST_ASSERT_TRUE(GsmFsmTestAccess::enqueueAt(
+            gsm, "AT", atExpectMask(AtSession::Expect::Ok)));
+        GsmFsmTestAccess::update(gsm);
+        TEST_ASSERT_EQUAL_UINT8(2, GsmFsmTestAccess::recoveryLevel(gsm));
+        TEST_ASSERT_TRUE(GsmFsmTestAccess::errorRecoveryCmdPending(gsm));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::setState(gsm, GsmState::ERROR);
+        GsmFsmTestAccess::setCooldownUntil(gsm, 0);
+        GsmFsmTestAccess::setRecoveryLevel(gsm, 2);
+        GsmFsmTestAccess::setErrorRecoveryCmdPending(gsm, true);
+        GsmFsmTestAccess::update(gsm);
+        TEST_ASSERT_EQUAL_UINT8(3, GsmFsmTestAccess::recoveryLevel(gsm));
+        TEST_ASSERT_TRUE(GsmFsmTestAccess::restartPending(gsm));
+        TEST_ASSERT_FALSE(GsmFsmTestAccess::errorRecoveryCmdPending(gsm));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::setState(gsm, GsmState::ERROR);
+        GsmFsmTestAccess::setCooldownUntil(gsm, 0);
+        GsmFsmTestAccess::setRecoveryLevel(gsm, 3);
+        GsmFsmTestAccess::setErrorRecoveryCmdPending(gsm, false);
+        Serial.clearTx();
+        GsmFsmTestAccess::update(gsm);
+        TEST_ASSERT_TRUE(GsmFsmTestAccess::errorRecoveryCmdPending(gsm));
+        TEST_ASSERT_TRUE(test_log::contains("recovery (level 3)"));
+        GsmFsmTestAccess::flushTx(gsm);
+        TEST_ASSERT_NOT_NULL(strstr(Serial.tx(), "AT+SAPBR=0,1"));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::setState(gsm, GsmState::ERROR);
+        GsmFsmTestAccess::setCooldownUntil(gsm, 0);
+        GsmFsmTestAccess::setRecoveryLevel(gsm, 3);
+        GsmFsmTestAccess::setErrorRecoveryCmdPending(gsm, true);
+        GsmFsmTestAccess::resetAwait(gsm);
+        GsmFsmTestAccess::update(gsm);
+        TEST_ASSERT_EQUAL_UINT8(3, GsmFsmTestAccess::recoveryLevel(gsm));
+        TEST_ASSERT_TRUE(GsmFsmTestAccess::errorRecoveryCmdPending(gsm));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::setState(gsm, GsmState::ERROR);
+        GsmFsmTestAccess::setCooldownUntil(gsm, 0);
+        GsmFsmTestAccess::setRecoveryLevel(gsm, 3);
+        GsmFsmTestAccess::setErrorRecoveryCmdPending(gsm, true);
+        GsmFsmTestAccess::setAwaitOk(gsm, true);
+        GsmFsmTestAccess::update(gsm);
+        TEST_ASSERT_EQUAL_UINT8(4, GsmFsmTestAccess::recoveryLevel(gsm));
+        TEST_ASSERT_TRUE(GsmFsmTestAccess::restartPending(gsm));
+        TEST_ASSERT_FALSE(GsmFsmTestAccess::errorRecoveryCmdPending(gsm));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::setState(gsm, GsmState::ERROR);
+        GsmFsmTestAccess::setCooldownUntil(gsm, 0);
+        GsmFsmTestAccess::setRecoveryLevel(gsm, 4);
+        GsmFsmTestAccess::setErrorRecoveryCmdPending(gsm, false);
+        GsmFsmTestAccess::update(gsm);
+        TEST_ASSERT_EQUAL_UINT8(1, GsmFsmTestAccess::recoveryLevel(gsm));
+        TEST_ASSERT_EQUAL_UINT8(1, GsmFsmTestAccess::errorRecoveryCycles(gsm));
+        TEST_ASSERT_TRUE(GsmFsmTestAccess::restartPending(gsm));
+        TEST_ASSERT_TRUE(test_log::contains("recovery (level 4)"));
+    }
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_creg_home_moves_to_gprs_setup);
@@ -781,5 +1193,11 @@ int main(int, char**) {
     RUN_TEST(test_gprs_attach_probe_fallback_and_ready);
     RUN_TEST(test_gprs_attach_waits_without_result);
     RUN_TEST(test_gprs_attach_and_getip_failures);
+    RUN_TEST(test_update_dispatches_all_states);
+    RUN_TEST(test_update_drains_at_result_and_prompt);
+    RUN_TEST(test_absorb_result_and_stall_fingerprint);
+    RUN_TEST(test_ready_reattach_apn_and_diagnostics);
+    RUN_TEST(test_ready_user_reboot_and_service_busy);
+    RUN_TEST(test_error_recovery_cooldown_levels_and_restart);
     return UNITY_END();
 }

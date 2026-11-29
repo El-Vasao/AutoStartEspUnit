@@ -152,5 +152,3 @@ void MqttClient::loop() {
     if (_fsm.isDisconnectPending()) return;
 }
 
-void GsmController::drainAtResult_() {}
-void GsmController::timeFailStep_(const char*) {}
