@@ -1,6 +1,7 @@
 #include <unity.h>
 
 #include <string.h>
+#include <string>
 
 #include "Arduino.h"
 #include "LogSink.h"
@@ -10,11 +11,28 @@
 #include "gsm/GsmController.h"
 #include "gsm/GsmInitPhase.h"
 
+// Восстанавливает GSM-настройки даже при падении ассерта внутри теста.
+struct GsmConfigGuard {
+    std::string apn;
+    std::string user;
+    std::string pass;
+    GsmConfigGuard()
+        : apn(config.testBase().gsm.apn),
+          user(config.testBase().gsm.apn_user),
+          pass(config.testBase().gsm.apn_pass) {}
+    ~GsmConfigGuard() {
+        strlcpy(config.testBase().gsm.apn, apn.c_str(), sizeof(config.testBase().gsm.apn));
+        strlcpy(config.testBase().gsm.apn_user, user.c_str(), sizeof(config.testBase().gsm.apn_user));
+        strlcpy(config.testBase().gsm.apn_pass, pass.c_str(), sizeof(config.testBase().gsm.apn_pass));
+    }
+};
+
 struct GsmFsmTestAccess {
     static void init(GsmController& gsm) { gsm.handleInit(); }
     static void reg(GsmController& gsm) { gsm.handleRegistering(); }
     static void gprs(GsmController& gsm) { gsm.handleGprsSetup(); }
     static void attach(GsmController& gsm) { gsm.handleGprsAttach(); }
+    static void getIp(GsmController& gsm) { gsm.handleGprsGetIp(); }
     static void rx(GsmController& gsm, const char* line) { gsm.onRxLine(line); }
     static void urc(GsmController& gsm, const char* line) { gsm.handleUrc(line); }
     static void awaitLine(GsmController& gsm, const char* line) { gsm.handleAwaitLine(line); }
@@ -49,6 +67,10 @@ struct GsmFsmTestAccess {
     static void setStateStartTime(GsmController& gsm, uint32_t v) { gsm._stateStartTime = v; }
     static uint8_t retryCount(const GsmController& gsm) { return gsm._retryCount; }
     static void setRetryCount(GsmController& gsm, uint8_t v) { gsm._retryCount = v; }
+    static void setAttachProbeStep(GsmController& gsm, uint8_t v) { gsm._attachProbeStep = v; }
+    static uint8_t attachProbeStep(const GsmController& gsm) { return gsm._attachProbeStep; }
+    static bool apnMatchesApplied(const GsmController& gsm) { return gsm.apnMatchesApplied_(); }
+    static void clearAppliedApn(GsmController& gsm) { gsm.clearAppliedApn_(); }
     static bool pdpDeact(const GsmController& gsm) { return gsm._pdpDeactSeen; }
     static bool closedSeen(const GsmController& gsm) { return gsm._closedSeen; }
     static const char* cclkSnap(const GsmController& gsm) { return gsm._cclkSnap; }
@@ -94,6 +116,21 @@ struct GsmFsmTestAccess {
         gsm._state = GsmState::GPRS_SETUP;
         gsm._lastCommandTime = 0;
         gsm._gprsCfgStep = 0;
+        gsm._retryCount = 0;
+        gsm.resetAwait();
+    }
+
+    static void armAttach(GsmController& gsm) {
+        gsm._state = GsmState::GPRS_ATTACH;
+        gsm._lastCommandTime = 0;
+        gsm._attachProbeStep = 0;
+        gsm._retryCount = 0;
+        gsm.resetAwait();
+    }
+
+    static void armGetIp(GsmController& gsm) {
+        gsm._state = GsmState::GPRS_GETIP;
+        gsm._lastCommandTime = 1;
         gsm._retryCount = 0;
         gsm.resetAwait();
     }
@@ -471,6 +508,262 @@ static void test_registration_searching_timeout_and_resend() {
     }
 }
 
+static void test_gprs_setup_user_pass_and_apn_snapshot() {
+    GsmConfigGuard guard;
+    strlcpy(config.testBase().gsm.apn, "internet", sizeof(config.testBase().gsm.apn));
+    strlcpy(config.testBase().gsm.apn_user, "user", sizeof(config.testBase().gsm.apn_user));
+    strlcpy(config.testBase().gsm.apn_pass, "pass", sizeof(config.testBase().gsm.apn_pass));
+
+    GsmController gsm;
+    GsmFsmTestAccess::armGprs(gsm);
+
+    Serial.clearTx();
+    GsmFsmTestAccess::gprs(gsm);
+    GsmFsmTestAccess::flushTx(gsm);
+    TEST_ASSERT_NOT_NULL(strstr(Serial.tx(), "AT+SAPBR=3,1,\"Contype\",\"GPRS\""));
+    GsmFsmTestAccess::acceptOk(gsm);
+
+    Serial.clearTx();
+    GsmFsmTestAccess::gprs(gsm);
+    GsmFsmTestAccess::flushTx(gsm);
+    TEST_ASSERT_NOT_NULL(strstr(Serial.tx(), "AT+SAPBR=3,1,\"APN\",\"internet\""));
+    GsmFsmTestAccess::acceptOk(gsm);
+
+    Serial.clearTx();
+    GsmFsmTestAccess::gprs(gsm);
+    GsmFsmTestAccess::flushTx(gsm);
+    TEST_ASSERT_NOT_NULL(strstr(Serial.tx(), "AT+SAPBR=3,1,\"USER\",\"user\""));
+    GsmFsmTestAccess::acceptOk(gsm);
+
+    Serial.clearTx();
+    GsmFsmTestAccess::gprs(gsm);
+    GsmFsmTestAccess::flushTx(gsm);
+    TEST_ASSERT_NOT_NULL(strstr(Serial.tx(), "AT+SAPBR=3,1,\"PWD\",\"pass\""));
+    GsmFsmTestAccess::acceptOk(gsm);
+
+    GsmFsmTestAccess::gprs(gsm);
+    TEST_ASSERT_EQUAL_INT((int)GsmState::GPRS_ATTACH, (int)GsmFsmTestAccess::state(gsm));
+    TEST_ASSERT_TRUE(GsmFsmTestAccess::apnMatchesApplied(gsm));
+
+    strlcpy(config.testBase().gsm.apn, "other", sizeof(config.testBase().gsm.apn));
+    TEST_ASSERT_FALSE(GsmFsmTestAccess::apnMatchesApplied(gsm));
+    GsmFsmTestAccess::clearAppliedApn(gsm);
+    TEST_ASSERT_FALSE(GsmFsmTestAccess::apnMatchesApplied(gsm));
+}
+
+static void test_gprs_setup_error_timeout_and_bad_apn() {
+    {
+        GsmConfigGuard guard;
+        GsmController gsm;
+        GsmFsmTestAccess::armGprs(gsm);
+        GsmFsmTestAccess::gprs(gsm);
+        GsmFsmTestAccess::acceptOk(gsm);
+        strlcpy(config.testBase().gsm.apn, "bad\"apn", sizeof(config.testBase().gsm.apn));
+        GsmFsmTestAccess::gprs(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmState::ERROR, (int)GsmFsmTestAccess::state(gsm));
+        TEST_ASSERT_TRUE(test_log::contains("quote or CR/LF"));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::armGprs(gsm);
+        GsmFsmTestAccess::setLastCommandTime(gsm, 1);
+        GsmFsmTestAccess::setAwaitError(gsm, true);
+        GsmFsmTestAccess::gprs(gsm);
+        TEST_ASSERT_EQUAL_UINT8(1, GsmFsmTestAccess::retryCount(gsm));
+        TEST_ASSERT_EQUAL_INT((int)GsmState::GPRS_SETUP, (int)GsmFsmTestAccess::state(gsm));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::armGprs(gsm);
+        GsmFsmTestAccess::setCregStat(gsm, 1);
+        GsmFsmTestAccess::setLastCommandTime(gsm, 1);
+        GsmFsmTestAccess::setAwaitError(gsm, true);
+        GsmFsmTestAccess::setRetryCount(gsm, Gsm::MAX_RETRIES - 1);
+        GsmFsmTestAccess::gprs(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmState::ERROR, (int)GsmFsmTestAccess::state(gsm));
+        TEST_ASSERT_TRUE(core.getErrorManager().isActive(ErrorCode::GSM_APN_FAIL));
+        TEST_ASSERT_TRUE(test_log::contains("APN setup failed"));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::armGprs(gsm);
+        GsmFsmTestAccess::setLastCommandTime(gsm, 1);
+        GsmFsmTestAccess::beginAwait(gsm, GsmFsmTestAccess::AwaitKind::OK, 1);
+        test_clock::advance(2);
+        GsmFsmTestAccess::gprs(gsm);
+        TEST_ASSERT_EQUAL_UINT8(1, GsmFsmTestAccess::retryCount(gsm));
+        TEST_ASSERT_EQUAL_INT((int)GsmState::GPRS_SETUP, (int)GsmFsmTestAccess::state(gsm));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::armGprs(gsm);
+        GsmFsmTestAccess::setCregStat(gsm, 1);
+        GsmFsmTestAccess::setLastCommandTime(gsm, 1);
+        GsmFsmTestAccess::setRetryCount(gsm, Gsm::MAX_RETRIES - 1);
+        GsmFsmTestAccess::beginAwait(gsm, GsmFsmTestAccess::AwaitKind::OK, 1);
+        test_clock::advance(2);
+        GsmFsmTestAccess::gprs(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmState::ERROR, (int)GsmFsmTestAccess::state(gsm));
+        TEST_ASSERT_TRUE(core.getErrorManager().isActive(ErrorCode::GSM_APN_FAIL));
+    }
+}
+
+static void test_gprs_attach_probe_fallback_and_ready() {
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::armAttach(gsm);
+
+        Serial.clearTx();
+        GsmFsmTestAccess::attach(gsm);
+        GsmFsmTestAccess::flushTx(gsm);
+        TEST_ASSERT_NOT_NULL(strstr(Serial.tx(), "AT+SAPBR=2,1"));
+        GsmFsmTestAccess::acceptOk(gsm);
+
+        GsmFsmTestAccess::attach(gsm);
+        TEST_ASSERT_EQUAL_UINT8(1, GsmFsmTestAccess::attachProbeStep(gsm));
+        Serial.clearTx();
+        GsmFsmTestAccess::attach(gsm);
+        GsmFsmTestAccess::flushTx(gsm);
+        TEST_ASSERT_NOT_NULL(strstr(Serial.tx(), "AT+SAPBR=1,1"));
+        GsmFsmTestAccess::acceptOk(gsm);
+
+        GsmFsmTestAccess::attach(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmState::GPRS_GETIP, (int)GsmFsmTestAccess::state(gsm));
+
+        Serial.clearTx();
+        GsmFsmTestAccess::getIp(gsm);
+        GsmFsmTestAccess::flushTx(gsm);
+        TEST_ASSERT_NOT_NULL(strstr(Serial.tx(), "AT+SAPBR=2,1"));
+        GsmFsmTestAccess::acceptOk(gsm, "+SAPBR: 1,1,\"10.1.2.3\"");
+        GsmFsmTestAccess::getIp(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmState::READY, (int)GsmFsmTestAccess::state(gsm));
+        GsmFsmTestAccess::flushTx(gsm);
+        TEST_ASSERT_NOT_NULL(strstr(Serial.tx(), "AT+CSQ"));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::armAttach(gsm);
+        GsmFsmTestAccess::attach(gsm);
+        GsmFsmTestAccess::flushTx(gsm);
+        GsmFsmTestAccess::acceptOk(gsm);
+        GsmFsmTestAccess::attach(gsm);
+        GsmFsmTestAccess::attach(gsm);
+        GsmFsmTestAccess::flushTx(gsm);
+        GsmFsmTestAccess::rx(gsm, "ERROR");
+        GsmFsmTestAccess::attach(gsm);
+        TEST_ASSERT_EQUAL_UINT8(2, GsmFsmTestAccess::attachProbeStep(gsm));
+        GsmFsmTestAccess::attach(gsm);
+        GsmFsmTestAccess::flushTx(gsm);
+        GsmFsmTestAccess::acceptOk(gsm, "+SAPBR: 1,1,\"10.1.2.3\"");
+        GsmFsmTestAccess::attach(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmState::READY, (int)GsmFsmTestAccess::state(gsm));
+        TEST_ASSERT_TRUE(test_log::contains("open failed, but IP present"));
+    }
+}
+
+static void test_gprs_attach_waits_without_result() {
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::armAttach(gsm);
+        GsmFsmTestAccess::setLastCommandTime(gsm, 1);
+        GsmFsmTestAccess::attach(gsm);
+        TEST_ASSERT_EQUAL_UINT8(0, GsmFsmTestAccess::attachProbeStep(gsm));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::armAttach(gsm);
+        GsmFsmTestAccess::setAttachProbeStep(gsm, 1);
+        GsmFsmTestAccess::setLastCommandTime(gsm, 1);
+        GsmFsmTestAccess::attach(gsm);
+        TEST_ASSERT_EQUAL_UINT8(1, GsmFsmTestAccess::attachProbeStep(gsm));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::armAttach(gsm);
+        GsmFsmTestAccess::setAttachProbeStep(gsm, 2);
+        GsmFsmTestAccess::setLastCommandTime(gsm, 1);
+        GsmFsmTestAccess::attach(gsm);
+        TEST_ASSERT_EQUAL_UINT8(2, GsmFsmTestAccess::attachProbeStep(gsm));
+    }
+}
+
+static void test_gprs_attach_and_getip_failures() {
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::armAttach(gsm);
+        GsmFsmTestAccess::setAttachProbeStep(gsm, 2);
+        GsmFsmTestAccess::setLastCommandTime(gsm, 1);
+        GsmFsmTestAccess::setAwaitError(gsm, true);
+        GsmFsmTestAccess::attach(gsm);
+        TEST_ASSERT_EQUAL_UINT8(1, GsmFsmTestAccess::retryCount(gsm));
+        TEST_ASSERT_EQUAL_UINT8(1, GsmFsmTestAccess::attachProbeStep(gsm));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::armAttach(gsm);
+        GsmFsmTestAccess::setCregStat(gsm, 1);
+        GsmFsmTestAccess::setAttachProbeStep(gsm, 2);
+        GsmFsmTestAccess::setLastCommandTime(gsm, 1);
+        GsmFsmTestAccess::setAwaitError(gsm, true);
+        GsmFsmTestAccess::setRetryCount(gsm, Gsm::MAX_RETRIES - 1);
+        GsmFsmTestAccess::attach(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmState::ERROR, (int)GsmFsmTestAccess::state(gsm));
+        TEST_ASSERT_TRUE(core.getErrorManager().isActive(ErrorCode::GSM_APN_FAIL));
+        TEST_ASSERT_TRUE(test_log::contains("SAPBR open failed"));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::armGetIp(gsm);
+        GsmFsmTestAccess::setAwaitError(gsm, true);
+        GsmFsmTestAccess::getIp(gsm);
+        TEST_ASSERT_EQUAL_UINT8(1, GsmFsmTestAccess::retryCount(gsm));
+        TEST_ASSERT_EQUAL_INT((int)GsmState::GPRS_GETIP, (int)GsmFsmTestAccess::state(gsm));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::armGetIp(gsm);
+        GsmFsmTestAccess::setCregStat(gsm, 1);
+        GsmFsmTestAccess::setAwaitError(gsm, true);
+        GsmFsmTestAccess::setRetryCount(gsm, Gsm::MAX_RETRIES - 1);
+        GsmFsmTestAccess::getIp(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmState::ERROR, (int)GsmFsmTestAccess::state(gsm));
+        TEST_ASSERT_TRUE(core.getErrorManager().isActive(ErrorCode::GSM_APN_FAIL));
+        TEST_ASSERT_TRUE(test_log::contains("failed to get IP"));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::armGetIp(gsm);
+        GsmFsmTestAccess::beginAwait(gsm, GsmFsmTestAccess::AwaitKind::IP, 1);
+        test_clock::advance(2);
+        GsmFsmTestAccess::getIp(gsm);
+        TEST_ASSERT_EQUAL_UINT8(1, GsmFsmTestAccess::retryCount(gsm));
+        TEST_ASSERT_EQUAL_INT((int)GsmState::GPRS_GETIP, (int)GsmFsmTestAccess::state(gsm));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::armGetIp(gsm);
+        GsmFsmTestAccess::setCregStat(gsm, 1);
+        GsmFsmTestAccess::setRetryCount(gsm, Gsm::MAX_RETRIES - 1);
+        GsmFsmTestAccess::beginAwait(gsm, GsmFsmTestAccess::AwaitKind::IP, 1);
+        test_clock::advance(2);
+        GsmFsmTestAccess::getIp(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmState::ERROR, (int)GsmFsmTestAccess::state(gsm));
+        TEST_ASSERT_TRUE(core.getErrorManager().isActive(ErrorCode::GSM_APN_FAIL));
+    }
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_creg_home_moves_to_gprs_setup);
@@ -483,5 +776,10 @@ int main(int, char**) {
     RUN_TEST(test_await_creg_and_ip_lines);
     RUN_TEST(test_registration_creg5_and_retry_error);
     RUN_TEST(test_registration_searching_timeout_and_resend);
+    RUN_TEST(test_gprs_setup_user_pass_and_apn_snapshot);
+    RUN_TEST(test_gprs_setup_error_timeout_and_bad_apn);
+    RUN_TEST(test_gprs_attach_probe_fallback_and_ready);
+    RUN_TEST(test_gprs_attach_waits_without_result);
+    RUN_TEST(test_gprs_attach_and_getip_failures);
     return UNITY_END();
 }
