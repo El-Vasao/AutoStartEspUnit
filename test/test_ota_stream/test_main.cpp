@@ -276,6 +276,134 @@ static void test_ring_stress_producer_consumer_keeps_all_bytes() {
 }
 #endif
 
+static void test_stream_size_guards_and_null_input() {
+    {
+        std::vector<uint8_t> pkt;
+        appendU32(pkt, 0);
+        OtaHandler ota;
+        TEST_ASSERT_FALSE(feed(ota, pkt));
+        TEST_ASSERT_TRUE(test_log::contains("fwSize вне диапазона"));
+        TEST_ASSERT_EQUAL_INT(0, ota_stub::beginCount());
+        TEST_ASSERT_FALSE(ota.holdsFlash());
+    }
+
+    {
+        std::vector<uint8_t> pkt;
+        appendU32(pkt, static_cast<uint32_t>(Ota::APP_IMAGE_MAX + 1));
+        OtaHandler ota;
+        TEST_ASSERT_FALSE(feed(ota, pkt));
+        TEST_ASSERT_TRUE(test_log::contains("fwSize вне диапазона"));
+        TEST_ASSERT_EQUAL_INT(0, ota_stub::beginCount());
+    }
+
+    {
+        OtaHandler ota;
+        TEST_ASSERT_TRUE(ota.streamFeed(nullptr, 0));
+        TEST_ASSERT_TRUE(ota.holdsFlash());
+        TEST_ASSERT_FALSE(ota.streamFinish());
+    }
+
+    {
+        OtaHandler ota;
+        TEST_ASSERT_FALSE(ota.streamFeed(nullptr, 1));
+    }
+}
+
+static void test_incomplete_firmware_and_tail() {
+    {
+        std::vector<uint8_t> pkt;
+        appendU32(pkt, 4);
+        pkt.push_back(0xE9);
+        pkt.push_back(0x03);
+        OtaHandler ota;
+        TEST_ASSERT_TRUE(feed(ota, pkt));
+        TEST_ASSERT_FALSE(ota.streamFinish());
+        TEST_ASSERT_TRUE(test_log::contains("прошивка неполная"));
+        TEST_ASSERT_EQUAL_INT(1, ota_stub::abortCount());
+        TEST_ASSERT_TRUE(bootIsRunning());
+    }
+
+    {
+        ota_stub::reset();
+        auto pkt = firmwarePacket();
+        appendName(pkt, "index.html.gz");
+        appendU32(pkt, 5); // размер есть, данных нет
+        OtaHandler ota;
+        TEST_ASSERT_TRUE(feed(ota, pkt));
+        TEST_ASSERT_FALSE(ota.streamFinish());
+        TEST_ASSERT_TRUE(test_log::contains("хвост ФС неполный"));
+        TEST_ASSERT_EQUAL_INT(0, ota_stub::abortCount());
+        TEST_ASSERT_TRUE(bootIsRunning());
+    }
+}
+
+static void test_tail_name_normalization_empty_file_and_long_name() {
+    {
+        auto pkt = firmwarePacket();
+        // Имя без ведущего слэша должно нормализоваться в абсолютный путь.
+        appendName(pkt, "index.html.gz");
+        appendU32(pkt, 1);
+        pkt.push_back('x');
+        appendU16(pkt, 0);
+        OtaHandler ota;
+        TEST_ASSERT_TRUE(feed(ota, pkt));
+        TEST_ASSERT_EQUAL_STRING("x", ram_fs::read("/index.html.gz").c_str());
+        TEST_ASSERT_TRUE(ota.streamFinish());
+    }
+
+    {
+        auto pkt = firmwarePacket();
+        appendName(pkt, "/index.html.gz");
+        appendU32(pkt, 0);
+        appendU16(pkt, 0);
+        OtaHandler ota;
+        TEST_ASSERT_TRUE(feed(ota, pkt));
+        TEST_ASSERT_TRUE(ram_fs::exists("/index.html.gz"));
+        TEST_ASSERT_EQUAL_STRING("", ram_fs::read("/index.html.gz").c_str());
+        TEST_ASSERT_TRUE(ota.streamFinish());
+    }
+
+    {
+        auto pkt = firmwarePacket();
+        appendU16(pkt, 64); // sizeof(OtaHandler::_nameBuf)
+        OtaHandler ota;
+        TEST_ASSERT_FALSE(feed(ota, pkt));
+        TEST_ASSERT_TRUE(test_log::contains("имя файла слишком длинное"));
+    }
+}
+
+static void test_stream_abort_and_http_session_failures() {
+    {
+        OtaHandler ota;
+        ota.streamAbort();
+        TEST_ASSERT_FALSE(ota.streamSucceeded());
+        TEST_ASSERT_FALSE(ota.holdsFlash());
+        const uint8_t b[] = {1};
+        TEST_ASSERT_FALSE(ota.streamFeed(b, sizeof b));
+        TEST_ASSERT_FALSE(ota.streamFinish());
+    }
+
+    {
+        OtaHandler ota;
+        ota.prepareHttpUploadSession();
+        ota.begin();
+        test_clock::advance(Timing::OTA_HTTP_UPLOAD_IDLE_MS + 1);
+        ota.update();
+        TEST_ASSERT_TRUE(test_log::contains("HTTP download idle timeout"));
+        TEST_ASSERT_FALSE(ota.holdsFlash());
+    }
+
+    {
+        OtaHandler ota;
+        ota.prepareHttpUploadSession();
+        ota.begin();
+        ota.notifyHttpUploadComplete(false);
+        ota.update();
+        TEST_ASSERT_TRUE(test_log::contains("HTTP download/stream failed"));
+        TEST_ASSERT_FALSE(ota.holdsFlash());
+    }
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_tail_rejects_config_and_program);
@@ -286,6 +414,10 @@ int main(int, char**) {
     RUN_TEST(test_ring_stall_times_out_and_fails_session);
     RUN_TEST(test_prepare_discards_stale_ring_bytes);
     RUN_TEST(test_begin_resets_parser_after_failed_session);
+    RUN_TEST(test_stream_size_guards_and_null_input);
+    RUN_TEST(test_incomplete_firmware_and_tail);
+    RUN_TEST(test_tail_name_normalization_empty_file_and_long_name);
+    RUN_TEST(test_stream_abort_and_http_session_failures);
 #if defined(OTA_TEST_HAS_THREADS)
     RUN_TEST(test_ring_stress_producer_consumer_keeps_all_bytes);
 #endif
