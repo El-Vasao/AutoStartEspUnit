@@ -33,6 +33,9 @@ struct State {
     std::map<std::string, Entry> files;
     std::vector<RamOp> trace;
     std::string failRenameTo;
+    std::string failOpenWrite;
+    std::string failRemove;
+    std::string failMkdir;
     bool failArmed{false};
 };
 
@@ -41,7 +44,10 @@ inline State& state() {
     return s;
 }
 
-inline void reset() { state() = State{}; }
+inline void reset() {
+    state() = State{};
+    ram_fs_fault::shortWrite = false;
+}
 
 inline const std::vector<RamOp>& trace() { return state().trace; }
 
@@ -49,6 +55,20 @@ inline void failNextRenameTo(const char* dest) {
     state().failRenameTo = dest ? dest : "";
     state().failArmed = true;
 }
+
+inline void failNextOpenWrite(const char* path) {
+    state().failOpenWrite = path ? path : "";
+}
+
+inline void failNextRemove(const char* path) {
+    state().failRemove = path ? path : "";
+}
+
+inline void failNextMkdir(const char* path) {
+    state().failMkdir = path ? path : "";
+}
+
+inline void failNextShortWrite() { ram_fs_fault::shortWrite = true; }
 
 inline bool exists(const char* path) {
     if (!path) return false;
@@ -72,7 +92,12 @@ inline std::string read(const char* path) {
 
 inline bool mkdir(const char* path) {
     if (!path || !path[0]) return false;
-    Entry& e = state().files[path];
+    auto& st = state();
+    if (!st.failMkdir.empty() && st.failMkdir == path) {
+        st.failMkdir.clear();
+        return false;
+    }
+    Entry& e = st.files[path];
     if (e.data && !e.isDir && !e.data->empty()) return false;
     e.isDir = true;
     if (!e.data) e.data = std::make_shared<std::string>();
@@ -81,11 +106,16 @@ inline bool mkdir(const char* path) {
 
 inline bool remove(const char* path) {
     RamOp op{RamOpKind::Remove, false, path ? path : "", ""};
-    auto& files = state().files;
-    auto it = files.find(op.from);
-    op.ok = it != files.end();
-    if (op.ok) files.erase(it);
-    state().trace.push_back(op);
+    auto& st = state();
+    if (!st.failRemove.empty() && st.failRemove == op.from) {
+        st.failRemove.clear();
+        st.trace.push_back(op);
+        return false;
+    }
+    auto it = st.files.find(op.from);
+    op.ok = it != st.files.end();
+    if (op.ok) st.files.erase(it);
+    st.trace.push_back(op);
     return op.ok;
 }
 
@@ -119,6 +149,10 @@ inline File open(const char* path, const char* mode) {
         return File::adopt(it->second.data, false);
     }
     if (!path || !path[0]) return File();
+    if (!st.failOpenWrite.empty() && st.failOpenWrite == path) {
+        st.failOpenWrite.clear();
+        return File();
+    }
     Entry& e = st.files[path];
     if (!e.data) e.data = std::make_shared<std::string>();
     if (mode[0] == 'w' || mode[0] == 'W') e.data->clear();

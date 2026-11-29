@@ -404,6 +404,74 @@ static void test_stream_abort_and_http_session_failures() {
     }
 }
 
+static void test_tail_filesystem_faults() {
+    {
+        auto pkt = firmwarePacket();
+        appendName(pkt, "/index.html.gz");
+        appendU32(pkt, 0);
+        ram_fs::failNextOpenWrite("/index.html.gz.tmp");
+        OtaHandler ota;
+        TEST_ASSERT_FALSE(feed(ota, pkt));
+        TEST_ASSERT_TRUE(test_log::contains("openWriteStream пустого файла"));
+    }
+
+    {
+        ota_stub::reset();
+        auto pkt = firmwarePacket();
+        appendName(pkt, "/index.html.gz");
+        appendU32(pkt, 0);
+        ram_fs::failNextRenameTo("/index.html.gz");
+        OtaHandler ota;
+        TEST_ASSERT_FALSE(feed(ota, pkt));
+        TEST_ASSERT_TRUE(test_log::contains("closeWriteStream пустого файла"));
+    }
+
+    {
+        ota_stub::reset();
+        auto pkt = firmwarePacket();
+        appendName(pkt, "/index.html.gz");
+        appendU32(pkt, 1);
+        pkt.push_back('x');
+        ram_fs::failNextShortWrite();
+        OtaHandler ota;
+        TEST_ASSERT_FALSE(feed(ota, pkt));
+        TEST_ASSERT_TRUE(test_log::contains("запись ФС не удалась"));
+    }
+
+    {
+        ota_stub::reset();
+        auto pkt = firmwarePacket();
+        appendName(pkt, "/index.html.gz");
+        appendU32(pkt, 1);
+        pkt.push_back('x');
+        ram_fs::failNextRenameTo("/index.html.gz");
+        OtaHandler ota;
+        TEST_ASSERT_FALSE(feed(ota, pkt));
+        TEST_ASSERT_TRUE(test_log::contains("фиксация или переименование ФС"));
+    }
+
+    {
+        ota_stub::reset();
+        auto pkt = firmwarePacket();
+        std::string longName(63, 'a');
+        appendName(pkt, longName.c_str());
+        OtaHandler ota;
+        TEST_ASSERT_FALSE(feed(ota, pkt));
+        TEST_ASSERT_TRUE(test_log::contains("слишком длинное для слэша"));
+    }
+}
+
+static void test_on_mode_exit_aborts_active_stream() {
+    OtaHandler ota;
+    ota.prepareHttpUploadSession();
+    ota.begin();
+    TEST_ASSERT_TRUE(ota.holdsFlash());
+    ota.onModeExit();
+    TEST_ASSERT_FALSE(ota.isOngoing());
+    TEST_ASSERT_FALSE(ota.holdsFlash());
+    TEST_ASSERT_FALSE(ota.streamSucceeded());
+}
+
 static void test_update_failures_fail_closed() {
     {
         OtaHandler ota;
@@ -478,6 +546,8 @@ int main(int, char**) {
     RUN_TEST(test_incomplete_firmware_and_tail);
     RUN_TEST(test_tail_name_normalization_empty_file_and_long_name);
     RUN_TEST(test_stream_abort_and_http_session_failures);
+    RUN_TEST(test_tail_filesystem_faults);
+    RUN_TEST(test_on_mode_exit_aborts_active_stream);
     RUN_TEST(test_update_failures_fail_closed);
     RUN_TEST(test_boot_pin_and_activate_failures);
 #if defined(OTA_TEST_HAS_THREADS)

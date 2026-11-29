@@ -359,6 +359,118 @@ static void test_refresh_free_space_and_stats() {
     TEST_ASSERT_TRUE(fileSystem.begin());
 }
 
+static void test_fault_injection_atomic_and_stream_failures() {
+    {
+        ram_fs::reset();
+        ram_fs::failNextMkdir("/blocked");
+        TEST_ASSERT_FALSE(fileSystem.atomicWrite("/blocked/file", "x", 1));
+        TEST_ASSERT_TRUE(test_log::contains("failed to create parent dir"));
+        TEST_ASSERT_FALSE(ram_fs::exists("/blocked/file"));
+    }
+
+    {
+        ram_fs::reset();
+        ram_fs::failNextOpenWrite("/open-fail.tmp");
+        TEST_ASSERT_FALSE(fileSystem.atomicWrite("/open-fail", "x", 1));
+        TEST_ASSERT_TRUE(test_log::contains("failed to create tmp file"));
+        TEST_ASSERT_FALSE(ram_fs::exists("/open-fail.tmp"));
+    }
+
+    {
+        ram_fs::reset();
+        ram_fs::failNextShortWrite();
+        TEST_ASSERT_FALSE(fileSystem.atomicWrite("/short", "abc", 3));
+        TEST_ASSERT_TRUE(test_log::contains("short write"));
+        TEST_ASSERT_FALSE(ram_fs::exists("/short"));
+        TEST_ASSERT_FALSE(ram_fs::exists("/short.tmp"));
+    }
+
+    {
+        ram_fs::reset();
+        ram_fs::put("/target", "old");
+        ram_fs::failNextRenameTo("/target.bak");
+        ram_fs::failNextRemove("/target");
+        TEST_ASSERT_FALSE(fileSystem.atomicWrite("/target", "new", 3));
+        TEST_ASSERT_TRUE(test_log::contains("cannot free target"));
+        TEST_ASSERT_EQUAL_STRING("old", ram_fs::read("/target").c_str());
+        TEST_ASSERT_FALSE(ram_fs::exists("/target.tmp"));
+    }
+
+    {
+        ram_fs::reset();
+        ram_fs::failNextMkdir("/wdir");
+        File f = fileSystem.openWriteStream("/wdir/file", 1);
+        TEST_ASSERT_FALSE(f);
+        TEST_ASSERT_TRUE(test_log::contains("failed to create parent dir"));
+    }
+
+    {
+        ram_fs::reset();
+        ram_fs::failNextOpenWrite("/wfile.tmp");
+        File f = fileSystem.openWriteStream("/wfile", 1);
+        TEST_ASSERT_FALSE(f);
+        TEST_ASSERT_TRUE(test_log::contains("failed to open"));
+    }
+
+    {
+        ram_fs::reset();
+        ram_fs::failNextMkdir("/ddir");
+        File f = fileSystem.openDirectWrite("/ddir/file", 1);
+        TEST_ASSERT_FALSE(f);
+        TEST_ASSERT_TRUE(test_log::contains("failed to create parent dir"));
+    }
+
+    {
+        ram_fs::reset();
+        ram_fs::failNextOpenWrite("/dfile");
+        File f = fileSystem.openDirectWrite("/dfile", 1);
+        TEST_ASSERT_FALSE(f);
+        TEST_ASSERT_TRUE(test_log::contains("failed to open"));
+    }
+
+    {
+        ram_fs::reset();
+        ram_fs::put("/cft", "old");
+        ram_fs::put("/cft.tmp", "new");
+        File f = openTmp("/cft.tmp");
+        ram_fs::failNextRenameTo("/cft.bak");
+        ram_fs::failNextRemove("/cft");
+        TEST_ASSERT_FALSE(fileSystem.closeWriteStream(f, "/cft", true));
+        TEST_ASSERT_TRUE(test_log::contains("cannot free target"));
+        TEST_ASSERT_EQUAL_STRING("old", ram_fs::read("/cft").c_str());
+        TEST_ASSERT_FALSE(ram_fs::exists("/cft.tmp"));
+    }
+}
+
+static void test_fault_injection_copy_failures() {
+    {
+        ram_fs::reset();
+        ram_fs::put("/config.json", "");
+        ram_fs::put("/config.bak", "backup");
+        ram_fs::failNextOpenWrite("/config.json.tmp");
+        TEST_ASSERT_FALSE(fileSystem.healthCheck());
+        TEST_ASSERT_FALSE(ram_fs::exists("/config.json.tmp"));
+    }
+
+    {
+        ram_fs::reset();
+        ram_fs::put("/config.json", "");
+        ram_fs::put("/config.bak", "backup");
+        ram_fs::failNextShortWrite();
+        TEST_ASSERT_FALSE(fileSystem.healthCheck());
+        TEST_ASSERT_FALSE(ram_fs::exists("/config.json.tmp"));
+    }
+
+    {
+        ram_fs::reset();
+        ram_fs::put("/config.json", "");
+        ram_fs::put("/config.bak", "backup");
+        ram_fs::failNextRemove("/config.json");
+        TEST_ASSERT_FALSE(fileSystem.healthCheck());
+        TEST_ASSERT_TRUE(ram_fs::exists("/config.json"));
+    }
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_commit_renames_target_to_bak_then_tmp);
@@ -377,5 +489,7 @@ int main(int, char**) {
     RUN_TEST(test_health_check_copy_failures);
     RUN_TEST(test_reclaim_orphans_and_gc);
     RUN_TEST(test_refresh_free_space_and_stats);
+    RUN_TEST(test_fault_injection_atomic_and_stream_failures);
+    RUN_TEST(test_fault_injection_copy_failures);
     return UNITY_END();
 }

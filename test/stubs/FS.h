@@ -10,6 +10,10 @@
 #include <memory>
 #include <string>
 
+namespace ram_fs_fault {
+inline bool shortWrite{false};
+}
+
 class File : public Stream {
 public:
     File() = default;
@@ -35,11 +39,19 @@ public:
     }
 
     size_t write(uint8_t c) override {
+        if (ram_fs_fault::shortWrite) {
+            ram_fs_fault::shortWrite = false;
+            return 0;
+        }
         if (!open_ || !writable_ || !data_) return 0;
         data_->push_back(static_cast<char>(c));
         return 1;
     }
     size_t write(const uint8_t* buffer, size_t size) override {
+        if (ram_fs_fault::shortWrite) {
+            ram_fs_fault::shortWrite = false;
+            return 0;
+        }
         if (!open_ || !writable_ || !data_ || size == 0 || !buffer) return 0;
         data_->append(reinterpret_cast<const char*>(buffer), size);
         return size;
