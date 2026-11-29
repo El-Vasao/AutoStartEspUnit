@@ -271,7 +271,7 @@ namespace Ota {
 // ADC (измерение напряжения)
 // ============================================================
 namespace Adc {
-    /// АЦП ESP32-C3: напряжение = raw × adc_voltage_coeff (калибровка в поле).
+    /// АЦП ESP32-C3 на 2.5 дБ: напряжение = raw × adc_voltage_coeff (калибровка в поле).
     constexpr uint8_t RESOLUTION_BITS = 12;
     constexpr uint16_t MAX_RAW = (1u << RESOLUTION_BITS) - 1u; ///< 12-битный АЦП (0..4095)
     /// Пачка чтений за тик: убивает ШИМ/ЭМП внутри одного опроса (~мс).
@@ -291,8 +291,8 @@ namespace Adc {
     /// Следование после commit: вниз быстро (стартер), вверх умеренно (генератор / стенд).
     constexpr float SLEW_FALL_V_PER_S = 20.f;
     constexpr float SLEW_RISE_V_PER_S = 10.f;
-    /// Грубая оценка стартера (~12 В при raw≈3000); калибровка по измеренному напряжению при сохранении.
-    constexpr float DEFAULT_COEFF = 0.004f;
+    /// Грубая оценка стартера (~12 В при raw≈2180 на 2.5 дБ); калибровка по измеренному напряжению при сохранении.
+    constexpr float DEFAULT_COEFF = 0.0055f;
     /// Журнал UART: шаг как у MQTT-графика.
     constexpr float LOG_BAND_V = 0.10f;
 }

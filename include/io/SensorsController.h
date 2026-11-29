@@ -36,7 +36,8 @@ struct TemperatureSensorData {
  *
  * Напряжение:
  * - oversample + медиана + EMA evidence, затем deadband/commit и асимметричный slew.
- * - `voltage = raw × vehicle.adc_voltage_coeff` (калибровка по измеренному напряжению).
+ * - АЦП на 2.5 дБ (вход делителя доходит до ~1,0 В); `voltage = raw ×
+ *   vehicle.adc_voltage_coeff`, коэффициент калибруется в шкале 2.5 дБ.
  */
 class SensorsController {
 public:

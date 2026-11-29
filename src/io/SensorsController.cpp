@@ -191,8 +191,11 @@ void SensorsController::begin() {
     // Подтяжка на стороне мастера: у эмулятора свой pull-up слабый (GPIO0).
     pinMode(Pin::ONEWIRE, INPUT_PULLUP);
 
-    // Делитель АКБ даёт на АЦП ~0–1 В; ослабление 0 дБ ≈ полная шкала 0–1.1 В на ESP32-C3.
-    analogSetAttenuation(ADC_0db);
+    // Делитель АКБ (38 кОм сверху, ~1:15) даёт на АЦП до ~1,0 В
+    // при заряде ~15 В. На ESP32-C3 0 дБ достоверно измеряет только ~0,1–0,95 В:
+    // при 0,94–0,97 В сырое упирается в 4095 и появляется ложный ADC_READ_FAIL.
+    // 2.5 дБ даёт запас до ~1,25 В; adc_voltage_coeff калибруется в этой шкале.
+    analogSetAttenuation(ADC_2_5db);
     analogReadResolution(Adc::RESOLUTION_BITS);
 
     auto& ow = owBackend();
