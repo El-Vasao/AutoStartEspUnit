@@ -147,6 +147,30 @@ struct GsmFsmTestAccess {
     static void clearResponse(GsmController& gsm) { gsm.clearResponse(); }
     static void logRxSnippet(GsmController& gsm, const char* tag) { gsm.logRxSnippet(tag); }
     static void flushInput(GsmController& gsm) { gsm.flushInput(); }
+    static void armInit(GsmController& gsm) {
+        gsm._state = GsmState::INIT;
+        gsm._initPhase = GsmInitPhase::HypSendAt;
+        gsm._lastCommandTime = 0;
+        gsm._baudSearchActive = false;
+        gsm._verifiedModemContactSinceStop = false;
+        gsm._firstAtFallbackStartMs = 0;
+        gsm._hypNextAttemptMs = 0;
+        gsm._waitFirstUntilMs = 0;
+        gsm._postLockQuietUntilMs = 0;
+        gsm.resetAwait();
+    }
+    static void setInitPhase(GsmController& gsm, GsmInitPhase phase) { gsm._initPhase = phase; }
+    static GsmInitPhase initPhase(const GsmController& gsm) { return gsm._initPhase; }
+    static void snapshotAppliedApn(GsmController& gsm) { gsm.snapshotAppliedApn_(); }
+    static void appendText(GsmController& gsm, const char* s) {
+        if (!s) return;
+        for (const char* p = s; *p; ++p) gsm.appendResponseChar(*p);
+    }
+    static void acceptOkText(GsmController& gsm, const char* prefix, const char* text) {
+        appendText(gsm, text);
+        appendText(gsm, "OK");
+        acceptOk(gsm, prefix);
+    }
     static void appendResponse(GsmController& gsm, char c) { gsm.appendResponseChar(c); }
     static bool responseContains(const GsmController& gsm, const char* needle) {
         return gsm.responseContains(needle);
@@ -1646,6 +1670,113 @@ static void test_bringup_reset_note_and_open_uart() {
     }
 }
 
+static void test_init_hypothesis_to_ready_resume() {
+    GsmConfigGuard guard;
+    GsmController gsm;
+    GsmFsmTestAccess::armInit(gsm);
+
+    Serial.clearTx();
+    GsmFsmTestAccess::init(gsm);
+    GsmFsmTestAccess::flushTx(gsm);
+    TEST_ASSERT_NOT_NULL(strstr(Serial.tx(), "AT\r"));
+    GsmFsmTestAccess::acceptOk(gsm);
+
+    GsmFsmTestAccess::init(gsm);
+    GsmFsmTestAccess::flushTx(gsm);
+    TEST_ASSERT_NOT_NULL(strstr(Serial.tx(), "AT+CGMI"));
+    GsmFsmTestAccess::acceptOkText(gsm, "+CGMI: SIMCOM", "SIMCOM");
+
+    GsmFsmTestAccess::init(gsm);
+    GsmFsmTestAccess::init(gsm);
+    GsmFsmTestAccess::flushTx(gsm);
+    TEST_ASSERT_NOT_NULL(strstr(Serial.tx(), "AT+IPR?"));
+    GsmFsmTestAccess::acceptOkText(gsm, "+IPR: 115200", "+IPR: 115200");
+
+    GsmFsmTestAccess::init(gsm);
+    GsmFsmTestAccess::init(gsm);
+    GsmFsmTestAccess::flushTx(gsm);
+    TEST_ASSERT_NOT_NULL(strstr(Serial.tx(), "AT+CREG?"));
+    GsmFsmTestAccess::acceptOkText(gsm, "+CREG: 0,1", "+CREG: 0,1");
+
+    GsmFsmTestAccess::init(gsm);
+    GsmFsmTestAccess::init(gsm);
+    GsmFsmTestAccess::flushTx(gsm);
+    TEST_ASSERT_NOT_NULL(strstr(Serial.tx(), "AT+CGATT?"));
+    GsmFsmTestAccess::acceptOkText(gsm, "+CGATT: 1", "+CGATT: 1");
+
+    GsmFsmTestAccess::init(gsm);
+    GsmFsmTestAccess::init(gsm);
+    GsmFsmTestAccess::flushTx(gsm);
+    TEST_ASSERT_NOT_NULL(strstr(Serial.tx(), "AT+SAPBR=2,1"));
+    GsmFsmTestAccess::snapshotAppliedApn(gsm);
+    GsmFsmTestAccess::acceptOkText(gsm, "+SAPBR: 1,1,\"10.1.2.3\"",
+                                   "+SAPBR: 1,1,\"10.1.2.3\"");
+
+    int guardSteps = 0;
+    while (GsmFsmTestAccess::state(gsm) != GsmState::READY && guardSteps++ < 30) {
+        GsmFsmTestAccess::init(gsm);
+        GsmFsmTestAccess::acceptOk(gsm);
+    }
+    TEST_ASSERT_EQUAL_INT((int)GsmState::READY, (int)GsmFsmTestAccess::state(gsm));
+    GsmFsmTestAccess::flushTx(gsm);
+    TEST_ASSERT_NOT_NULL(strstr(Serial.tx(), "AT+CSQ"));
+}
+
+static void test_init_ipr_mismatch_lock_flow() {
+    GsmController gsm;
+    GsmFsmTestAccess::setState(gsm, GsmState::INIT);
+    GsmFsmTestAccess::setInitPhase(gsm, GsmInitPhase::DIprWait);
+    GsmFsmTestAccess::appendText(gsm, "+IPR: 9600");
+    GsmFsmTestAccess::setAwaitOk(gsm, true);
+
+    GsmFsmTestAccess::init(gsm);
+    TEST_ASSERT_EQUAL_INT((int)GsmInitPhase::DLockWaitIpr,
+                          (int)GsmFsmTestAccess::phase(gsm));
+    Serial.clearTx();
+    GsmFsmTestAccess::flushTx(gsm);
+    TEST_ASSERT_NOT_NULL(strstr(Serial.tx(), "AT+IPR=115200"));
+    GsmFsmTestAccess::acceptOk(gsm);
+
+    GsmFsmTestAccess::init(gsm);
+    TEST_ASSERT_EQUAL_INT((int)GsmInitPhase::DLockWaitW,
+                          (int)GsmFsmTestAccess::phase(gsm));
+    Serial.clearTx();
+    GsmFsmTestAccess::flushTx(gsm);
+    TEST_ASSERT_NOT_NULL(strstr(Serial.tx(), "AT&W"));
+    GsmFsmTestAccess::acceptOk(gsm);
+
+    GsmFsmTestAccess::init(gsm);
+    TEST_ASSERT_EQUAL_INT((int)GsmInitPhase::DLockAwaitVerifyAt,
+                          (int)GsmFsmTestAccess::phase(gsm));
+    Serial.clearTx();
+    GsmFsmTestAccess::flushTx(gsm);
+    TEST_ASSERT_NOT_NULL(strstr(Serial.tx(), "AT\r"));
+    GsmFsmTestAccess::acceptOk(gsm);
+
+    GsmFsmTestAccess::init(gsm);
+    TEST_ASSERT_EQUAL_INT((int)GsmInitPhase::CCreg,
+                          (int)GsmFsmTestAccess::phase(gsm));
+}
+
+static void test_init_cgatt_retry_backoff() {
+    GsmController gsm;
+    GsmFsmTestAccess::setState(gsm, GsmState::INIT);
+    GsmFsmTestAccess::setInitPhase(gsm, GsmInitPhase::CCgattWait);
+    GsmFsmTestAccess::setAwaitError(gsm, true);
+
+    GsmFsmTestAccess::init(gsm);
+    TEST_ASSERT_EQUAL_INT((int)GsmInitPhase::CCgattBackoff,
+                          (int)GsmFsmTestAccess::phase(gsm));
+    test_clock::advance(Gsm::INIT_CGATT_RETRY_DELAY_MS + 1);
+    GsmFsmTestAccess::init(gsm);
+    TEST_ASSERT_EQUAL_INT((int)GsmInitPhase::CCgatt,
+                          (int)GsmFsmTestAccess::phase(gsm));
+    Serial.clearTx();
+    GsmFsmTestAccess::init(gsm);
+    GsmFsmTestAccess::flushTx(gsm);
+    TEST_ASSERT_NOT_NULL(strstr(Serial.tx(), "AT+CGATT?"));
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_creg_home_moves_to_gprs_setup);
@@ -1679,5 +1810,8 @@ int main(int, char**) {
     RUN_TEST(test_core_leave_ready_and_reattach_backoff);
     RUN_TEST(test_core_sendat_queue_full_and_stop);
     RUN_TEST(test_bringup_reset_note_and_open_uart);
+    RUN_TEST(test_init_hypothesis_to_ready_resume);
+    RUN_TEST(test_init_ipr_mismatch_lock_flow);
+    RUN_TEST(test_init_cgatt_retry_backoff);
     return UNITY_END();
 }
