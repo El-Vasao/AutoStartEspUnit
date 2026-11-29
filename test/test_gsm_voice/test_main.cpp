@@ -12,6 +12,8 @@
 #include "program/ProgramExecutor.h"
 
 struct GsmVoiceTestAccess {
+    using AwaitKind = GsmController::AwaitKind;
+
     static void armInboundHangup(GsmController& gsm, uint8_t programId) {
         gsm._state = GsmState::READY;
         gsm._voiceKind = GsmController::VoiceKind::Inbound;
@@ -81,6 +83,27 @@ struct GsmVoiceTestAccess {
     static void notifyDrained(GsmController& gsm) { gsm.notifyMqttDrainedForServiceEpoch(); }
 
     static GsmController::VoicePhase phase(const GsmController& gsm) { return gsm._voicePhase; }
+    static void setPhase(GsmController& gsm, GsmController::VoicePhase phase) {
+        gsm._voicePhase = phase;
+        gsm._voiceEpochStartMs = millis();
+    }
+    static void setPhaseDeadline(GsmController& gsm, uint32_t deadline) {
+        gsm._voicePhaseDeadlineMs = deadline;
+    }
+    static void setHangupDeadline(GsmController& gsm, uint32_t deadline) {
+        gsm._voiceHangupDeadlineMs = deadline;
+    }
+    static void setNoCarrier(GsmController& gsm, bool v) { gsm._voiceNoCarrier = v; }
+    static void setKind(GsmController& gsm, GsmController::VoiceKind kind) { gsm._voiceKind = kind; }
+    static void setResult(GsmController& gsm, bool ready, bool ok) {
+        gsm._voiceResultReady = ready;
+        gsm._voiceResultOk = ok;
+    }
+    static void beginAwait(GsmController& gsm, GsmController::AwaitKind kind, uint32_t timeoutMs) {
+        gsm.beginAwait(kind, timeoutMs);
+    }
+    static void setAwaitError(GsmController& gsm, bool v) { gsm._awaitError = v; }
+    static void setAwaitOk(GsmController& gsm, bool v) { gsm._awaitOk = v; }
     static GsmController::VoiceKind kind(const GsmController& gsm) { return gsm._voiceKind; }
     static const char* phone(const GsmController& gsm) { return gsm._voicePhone; }
     static bool resultReady(const GsmController& gsm) { return gsm._voiceResultReady; }
@@ -311,6 +334,184 @@ static void test_request_sms_owner_guards_and_success() {
                           (int)GsmVoiceTestAccess::phase(gsm));
 }
 
+static void test_voice_error_and_timeout_phases() {
+    {
+        GsmController gsm;
+        GsmVoiceTestAccess::armReady(gsm, false);
+        GsmVoiceTestAccess::setKind(gsm, GsmController::VoiceKind::OutCall);
+        GsmVoiceTestAccess::setPhase(gsm, GsmController::VoicePhase::DialWaitOk);
+        GsmVoiceTestAccess::setAwaitError(gsm, true);
+        GsmVoiceTestAccess::service(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmController::VoicePhase::FinishFail,
+                              (int)GsmVoiceTestAccess::phase(gsm));
+        GsmVoiceTestAccess::service(gsm);
+        TEST_ASSERT_TRUE(GsmVoiceTestAccess::resultReady(gsm));
+        TEST_ASSERT_FALSE(GsmVoiceTestAccess::resultOk(gsm));
+    }
+
+    {
+        GsmController gsm;
+        GsmVoiceTestAccess::armReady(gsm, false);
+        GsmVoiceTestAccess::setKind(gsm, GsmController::VoiceKind::OutCall);
+        GsmVoiceTestAccess::setPhase(gsm, GsmController::VoicePhase::DialWaitOk);
+        GsmVoiceTestAccess::beginAwait(gsm, GsmVoiceTestAccess::AwaitKind::OK, 1);
+        test_clock::advance(2);
+        GsmVoiceTestAccess::service(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmController::VoicePhase::FinishFail,
+                              (int)GsmVoiceTestAccess::phase(gsm));
+    }
+
+    {
+        GsmController gsm;
+        GsmVoiceTestAccess::armReady(gsm, false);
+        GsmVoiceTestAccess::setKind(gsm, GsmController::VoiceKind::OutSms);
+        GsmVoiceTestAccess::setPhase(gsm, GsmController::VoicePhase::CmgsCmgfWait);
+        GsmVoiceTestAccess::setAwaitError(gsm, true);
+        GsmVoiceTestAccess::service(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmController::VoicePhase::FinishFail,
+                              (int)GsmVoiceTestAccess::phase(gsm));
+        TEST_ASSERT_TRUE(test_log::contains("CMGF=1 failed"));
+    }
+
+    {
+        GsmController gsm;
+        GsmVoiceTestAccess::armReady(gsm, false);
+        GsmVoiceTestAccess::setKind(gsm, GsmController::VoiceKind::OutSms);
+        GsmVoiceTestAccess::setPhase(gsm, GsmController::VoicePhase::CmgsWaitPrompt);
+        GsmVoiceTestAccess::setPhaseDeadline(gsm, millis() - 1);
+        GsmVoiceTestAccess::service(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmController::VoicePhase::CmgsAbortEsc,
+                              (int)GsmVoiceTestAccess::phase(gsm));
+        GsmVoiceTestAccess::setAwaitError(gsm, true);
+        GsmVoiceTestAccess::service(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmController::VoicePhase::FinishFail,
+                              (int)GsmVoiceTestAccess::phase(gsm));
+    }
+
+    {
+        GsmController gsm;
+        GsmVoiceTestAccess::armReady(gsm, false);
+        GsmVoiceTestAccess::setKind(gsm, GsmController::VoiceKind::OutSms);
+        GsmVoiceTestAccess::setPhase(gsm, GsmController::VoicePhase::CmgsWaitOk);
+        GsmVoiceTestAccess::setAwaitError(gsm, true);
+        GsmVoiceTestAccess::service(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmController::VoicePhase::CmgsAbortEsc,
+                              (int)GsmVoiceTestAccess::phase(gsm));
+        GsmVoiceTestAccess::setAwaitOk(gsm, true);
+        GsmVoiceTestAccess::service(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmController::VoicePhase::FinishFail,
+                              (int)GsmVoiceTestAccess::phase(gsm));
+    }
+
+    {
+        GsmController gsm;
+        GsmVoiceTestAccess::armReady(gsm, false);
+        GsmVoiceTestAccess::setKind(gsm, GsmController::VoiceKind::Inbound);
+        GsmVoiceTestAccess::setPhase(gsm, GsmController::VoicePhase::AnswerWait);
+        GsmVoiceTestAccess::setAwaitError(gsm, true);
+        GsmVoiceTestAccess::service(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmController::VoicePhase::FinishFail,
+                              (int)GsmVoiceTestAccess::phase(gsm));
+    }
+
+    {
+        GsmController gsm;
+        GsmVoiceTestAccess::armReady(gsm, false);
+        GsmVoiceTestAccess::setKind(gsm, GsmController::VoiceKind::OutCall);
+        GsmVoiceTestAccess::setPhase(gsm, GsmController::VoicePhase::HangupWait);
+        GsmVoiceTestAccess::setAwaitError(gsm, true);
+        GsmVoiceTestAccess::service(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmController::VoicePhase::FinishFail,
+                              (int)GsmVoiceTestAccess::phase(gsm));
+    }
+
+    {
+        GsmController gsm;
+        GsmVoiceTestAccess::armReady(gsm, false);
+        GsmVoiceTestAccess::setKind(gsm, GsmController::VoiceKind::Inbound);
+        GsmVoiceTestAccess::setPhase(gsm, GsmController::VoicePhase::CollectPassword);
+        GsmVoiceTestAccess::setPhaseDeadline(gsm, millis() - 1);
+        GsmVoiceTestAccess::service(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmController::VoicePhase::HangupSend,
+                              (int)GsmVoiceTestAccess::phase(gsm));
+        TEST_ASSERT_TRUE(test_log::contains("password timeout"));
+    }
+
+    {
+        GsmController gsm;
+        GsmVoiceTestAccess::armReady(gsm, false);
+        GsmVoiceTestAccess::setKind(gsm, GsmController::VoiceKind::Inbound);
+        GsmVoiceTestAccess::setPhase(gsm, GsmController::VoicePhase::CollectProgId);
+        GsmVoiceTestAccess::setPhaseDeadline(gsm, millis() - 1);
+        GsmVoiceTestAccess::service(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmController::VoicePhase::HangupSend,
+                              (int)GsmVoiceTestAccess::phase(gsm));
+        TEST_ASSERT_FALSE(GsmVoiceTestAccess::pendingValid(gsm));
+        TEST_ASSERT_TRUE(test_log::contains("program id timeout"));
+    }
+}
+
+static void test_voice_abort_and_inbound_guards() {
+    {
+        GsmController gsm;
+        GsmVoiceTestAccess::armReady(gsm, false);
+        GsmVoiceTestAccess::setKind(gsm, GsmController::VoiceKind::OutCall);
+        GsmVoiceTestAccess::setPhase(gsm, GsmController::VoicePhase::NeedMqttDrain);
+        gsm.abortModemServiceEpoch();
+        TEST_ASSERT_EQUAL_INT((int)GsmController::VoicePhase::Idle,
+                              (int)GsmVoiceTestAccess::phase(gsm));
+        TEST_ASSERT_TRUE(GsmVoiceTestAccess::resultReady(gsm));
+        TEST_ASSERT_FALSE(GsmVoiceTestAccess::resultOk(gsm));
+    }
+
+    {
+        GsmController gsm;
+        GsmVoiceTestAccess::armReady(gsm, false);
+        GsmVoiceTestAccess::setKind(gsm, GsmController::VoiceKind::OutCall);
+        GsmVoiceTestAccess::setPhase(gsm, GsmController::VoicePhase::DialRing);
+        gsm.abortModemServiceEpoch();
+        TEST_ASSERT_EQUAL_INT((int)GsmController::VoicePhase::HangupSend,
+                              (int)GsmVoiceTestAccess::phase(gsm));
+    }
+
+    {
+        GsmController gsm;
+        GsmVoiceTestAccess::armReady(gsm, false);
+        GsmVoiceTestAccess::setPhase(gsm, GsmController::VoicePhase::Idle);
+        gsm.notifyMqttDrainedForServiceEpoch();
+        TEST_ASSERT_EQUAL_INT((int)GsmController::VoicePhase::Idle,
+                              (int)GsmVoiceTestAccess::phase(gsm));
+        gsm.abortModemServiceEpoch();
+        TEST_ASSERT_EQUAL_INT((int)GsmController::VoicePhase::Idle,
+                              (int)GsmVoiceTestAccess::phase(gsm));
+    }
+
+    {
+        GsmController gsm;
+        GsmVoiceTestAccess::armReady(gsm, false);
+        GsmVoiceTestAccess::rx(gsm, "RING");
+        TEST_ASSERT_EQUAL_INT((int)GsmController::VoicePhase::Idle,
+                              (int)GsmVoiceTestAccess::phase(gsm));
+        GsmVoiceTestAccess::rx(gsm, "+CLIP: \"+79991234567\",145");
+        TEST_ASSERT_EQUAL_INT((int)GsmController::VoicePhase::Idle,
+                              (int)GsmVoiceTestAccess::phase(gsm));
+    }
+
+    {
+        strlcpy(config.testBase().gsm.owner_phone, "+79991234567",
+                sizeof(config.testBase().gsm.owner_phone));
+        strlcpy(config.testBase().gsm.dtmf_password, "12",
+                sizeof(config.testBase().gsm.dtmf_password));
+        GsmController gsm;
+        GsmVoiceTestAccess::armReady(gsm, false);
+        GsmVoiceTestAccess::rx(gsm, "RING");
+        GsmVoiceTestAccess::rx(gsm, "+CLIP: \"+79990000000\",145");
+        TEST_ASSERT_EQUAL_INT((int)GsmController::VoicePhase::Idle,
+                              (int)GsmVoiceTestAccess::phase(gsm));
+        TEST_ASSERT_TRUE(test_log::contains("CLIP rejected"));
+    }
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_hangup_send_deadline_does_not_start_program);
@@ -319,5 +520,7 @@ int main(int, char**) {
     RUN_TEST(test_dtmf_during_starter_step_is_taken_for_start_same_tick);
     RUN_TEST(test_request_call_owner_guards_and_success);
     RUN_TEST(test_request_sms_owner_guards_and_success);
+    RUN_TEST(test_voice_error_and_timeout_phases);
+    RUN_TEST(test_voice_abort_and_inbound_guards);
     return UNITY_END();
 }
