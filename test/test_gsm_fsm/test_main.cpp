@@ -161,6 +161,29 @@ struct GsmFsmTestAccess {
     }
     static void setInitPhase(GsmController& gsm, GsmInitPhase phase) { gsm._initPhase = phase; }
     static GsmInitPhase initPhase(const GsmController& gsm) { return gsm._initPhase; }
+    static void setFirstAtFallback(GsmController& gsm, uint32_t v) {
+        gsm._firstAtFallbackStartMs = v;
+    }
+    static void setDidPreBaudSearchCfun(GsmController& gsm, bool v) {
+        gsm._didPreBaudSearchCfun = v;
+    }
+    static void setBaudSearchActive(GsmController& gsm, bool v) { gsm._baudSearchActive = v; }
+    static void setBaudSearchBaudIdx(GsmController& gsm, uint8_t v) {
+        gsm._baudSearchBaudIdx = v;
+    }
+    static uint8_t baudSearchBaudIdx(const GsmController& gsm) {
+        return gsm._baudSearchBaudIdx;
+    }
+    static void setBaudSearchDeadline(GsmController& gsm, uint32_t v) {
+        gsm._baudSearchDeadlineMs = v;
+    }
+    static void setBaudCooldownUntil(GsmController& gsm, uint32_t v) {
+        gsm._baudCooldownUntilMs = v;
+    }
+    static void setDidIprNvProbe(GsmController& gsm, bool v) {
+        gsm._didIprNvProbeThisCycle = v;
+    }
+    static GsmState postResumeTarget(const GsmController& gsm) { return gsm._postResumeTarget; }
     static void snapshotAppliedApn(GsmController& gsm) { gsm.snapshotAppliedApn_(); }
     static void appendText(GsmController& gsm, const char* s) {
         if (!s) return;
@@ -1777,6 +1800,204 @@ static void test_init_cgatt_retry_backoff() {
     TEST_ASSERT_NOT_NULL(strstr(Serial.tx(), "AT+CGATT?"));
 }
 
+static void test_init_precfun_and_post_cfun_baud_search() {
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::armInit(gsm);
+        GsmFsmTestAccess::setFirstAtFallback(gsm, millis() - Gsm::PRE_CFUN_AFTER_MS - 1);
+        GsmFsmTestAccess::setDidPreBaudSearchCfun(gsm, false);
+
+        Serial.clearTx();
+        GsmFsmTestAccess::init(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmInitPhase::PreCfunSend,
+                              (int)GsmFsmTestAccess::phase(gsm));
+        GsmFsmTestAccess::init(gsm);
+        GsmFsmTestAccess::flushTx(gsm);
+        TEST_ASSERT_NOT_NULL(strstr(Serial.tx(), "AT+CFUN=1,1"));
+
+        GsmFsmTestAccess::init(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmInitPhase::PreCfunQuiet,
+                              (int)GsmFsmTestAccess::phase(gsm));
+        test_clock::advance(Gsm::POST_CFUN_QUIET_MS + 1);
+        GsmFsmTestAccess::init(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmInitPhase::HypSendAt,
+                              (int)GsmFsmTestAccess::phase(gsm));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::armInit(gsm);
+        GsmFsmTestAccess::setFirstAtFallback(gsm, millis() - Gsm::PRE_CFUN_AFTER_MS - 1);
+        GsmFsmTestAccess::setDidPreBaudSearchCfun(gsm, true);
+
+        GsmFsmTestAccess::init(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmInitPhase::BsSettle,
+                              (int)GsmFsmTestAccess::phase(gsm));
+        test_clock::advance(Gsm::BAUD_SEARCH_SETTLE_PER_BAUD_MS + 1);
+        GsmFsmTestAccess::init(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmInitPhase::BsSendAt,
+                              (int)GsmFsmTestAccess::phase(gsm));
+
+        Serial.clearTx();
+        GsmFsmTestAccess::init(gsm);
+        GsmFsmTestAccess::flushTx(gsm);
+        TEST_ASSERT_NOT_NULL(strstr(Serial.tx(), "AT\r"));
+        GsmFsmTestAccess::acceptOk(gsm);
+
+        GsmFsmTestAccess::init(gsm);
+        GsmFsmTestAccess::flushTx(gsm);
+        TEST_ASSERT_NOT_NULL(strstr(Serial.tx(), "AT+CGMI"));
+        GsmFsmTestAccess::acceptOkText(gsm, "+CGMI: SIMCOM", "SIMCOM");
+        GsmFsmTestAccess::init(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmInitPhase::DIprQ,
+                              (int)GsmFsmTestAccess::phase(gsm));
+    }
+}
+
+static void test_init_baud_search_error_and_cgmi_failure() {
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::armInit(gsm);
+        GsmFsmTestAccess::setBaudSearchActive(gsm, true);
+        GsmFsmTestAccess::setInitPhase(gsm, GsmInitPhase::BsAwaitAt);
+        GsmFsmTestAccess::setBaudSearchBaudIdx(gsm, 0);
+        GsmFsmTestAccess::setAwaitError(gsm, true);
+        GsmFsmTestAccess::init(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmInitPhase::BsSettle,
+                              (int)GsmFsmTestAccess::phase(gsm));
+        TEST_ASSERT_EQUAL_UINT8(1, GsmFsmTestAccess::baudSearchBaudIdx(gsm));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::armInit(gsm);
+        GsmFsmTestAccess::setBaudSearchActive(gsm, true);
+        GsmFsmTestAccess::setInitPhase(gsm, GsmInitPhase::BsAwaitAt);
+        GsmFsmTestAccess::setBaudSearchBaudIdx(gsm, Gsm::UART_BAUD_CANDIDATE_COUNT - 1);
+        GsmFsmTestAccess::setAwaitError(gsm, true);
+        GsmFsmTestAccess::init(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmInitPhase::BsCooldown,
+                              (int)GsmFsmTestAccess::phase(gsm));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::armInit(gsm);
+        GsmFsmTestAccess::setBaudSearchActive(gsm, true);
+        GsmFsmTestAccess::setInitPhase(gsm, GsmInitPhase::BsAwaitCgmi);
+        GsmFsmTestAccess::setBaudSearchBaudIdx(gsm, 0);
+        GsmFsmTestAccess::setAwaitError(gsm, true);
+        GsmFsmTestAccess::init(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmInitPhase::BsSettle,
+                              (int)GsmFsmTestAccess::phase(gsm));
+        TEST_ASSERT_EQUAL_UINT8(1, GsmFsmTestAccess::baudSearchBaudIdx(gsm));
+    }
+}
+
+static void test_init_early_ate_ipr_and_lock_failures() {
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::armInit(gsm);
+        GsmFsmTestAccess::setInitPhase(gsm, GsmInitPhase::EarlyAteSend);
+        GsmFsmTestAccess::init(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmInitPhase::EarlyAteWait,
+                              (int)GsmFsmTestAccess::phase(gsm));
+        GsmFsmTestAccess::setAwaitError(gsm, true);
+        GsmFsmTestAccess::init(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmInitPhase::DIprQ,
+                              (int)GsmFsmTestAccess::phase(gsm));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::armInit(gsm);
+        GsmFsmTestAccess::setInitPhase(gsm, GsmInitPhase::DIprWait);
+        GsmFsmTestAccess::setLastCommandTime(gsm, 1);
+        GsmFsmTestAccess::setAwaitError(gsm, true);
+        GsmFsmTestAccess::init(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmInitPhase::CCreg,
+                              (int)GsmFsmTestAccess::phase(gsm));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::armInit(gsm);
+        GsmFsmTestAccess::setInitPhase(gsm, GsmInitPhase::DIprWait);
+        GsmFsmTestAccess::setLastCommandTime(gsm, 1);
+        GsmFsmTestAccess::beginAwait(gsm, GsmFsmTestAccess::AwaitKind::OK, 1);
+        test_clock::advance(2);
+        GsmFsmTestAccess::init(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmInitPhase::CCreg,
+                              (int)GsmFsmTestAccess::phase(gsm));
+    }
+
+    const GsmInitPhase lockPhases[] = {
+        GsmInitPhase::DLockWaitIpr,
+        GsmInitPhase::DLockWaitW,
+        GsmInitPhase::DLockAwaitVerifyAt,
+    };
+    for (GsmInitPhase phase : lockPhases) {
+        GsmController gsm;
+        GsmFsmTestAccess::armInit(gsm);
+        GsmFsmTestAccess::setInitPhase(gsm, phase);
+        GsmFsmTestAccess::setAwaitError(gsm, true);
+        GsmFsmTestAccess::init(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmInitPhase::CCreg,
+                              (int)GsmFsmTestAccess::phase(gsm));
+    }
+}
+
+static void test_init_creg_and_sapbr_failure_targets() {
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::armInit(gsm);
+        GsmFsmTestAccess::setInitPhase(gsm, GsmInitPhase::CCregWait);
+        GsmFsmTestAccess::setAwaitError(gsm, true);
+        GsmFsmTestAccess::init(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmInitPhase::ModAte,
+                              (int)GsmFsmTestAccess::phase(gsm));
+        TEST_ASSERT_EQUAL_INT((int)GsmState::REGISTERING,
+                              (int)GsmFsmTestAccess::postResumeTarget(gsm));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::armInit(gsm);
+        GsmFsmTestAccess::setInitPhase(gsm, GsmInitPhase::CSapbrWait);
+        GsmFsmTestAccess::setCregStat(gsm, 1);
+        GsmFsmTestAccess::setAwaitError(gsm, true);
+        GsmFsmTestAccess::init(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmInitPhase::ModAte,
+                              (int)GsmFsmTestAccess::phase(gsm));
+        TEST_ASSERT_EQUAL_INT((int)GsmState::GPRS_SETUP,
+                              (int)GsmFsmTestAccess::postResumeTarget(gsm));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::armInit(gsm);
+        GsmFsmTestAccess::setInitPhase(gsm, GsmInitPhase::CSapbrWait);
+        GsmFsmTestAccess::setCregStat(gsm, 0);
+        GsmFsmTestAccess::setAwaitError(gsm, true);
+        GsmFsmTestAccess::init(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmInitPhase::ModAte,
+                              (int)GsmFsmTestAccess::phase(gsm));
+        TEST_ASSERT_EQUAL_INT((int)GsmState::REGISTERING,
+                              (int)GsmFsmTestAccess::postResumeTarget(gsm));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::armInit(gsm);
+        GsmFsmTestAccess::setInitPhase(gsm, GsmInitPhase::CSapbrWait);
+        GsmFsmTestAccess::setCregStat(gsm, 1);
+        GsmFsmTestAccess::setAwaitOk(gsm, true);
+        GsmFsmTestAccess::init(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmState::GPRS_SETUP,
+                              (int)GsmFsmTestAccess::postResumeTarget(gsm));
+    }
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_creg_home_moves_to_gprs_setup);
@@ -1813,5 +2034,9 @@ int main(int, char**) {
     RUN_TEST(test_init_hypothesis_to_ready_resume);
     RUN_TEST(test_init_ipr_mismatch_lock_flow);
     RUN_TEST(test_init_cgatt_retry_backoff);
+    RUN_TEST(test_init_precfun_and_post_cfun_baud_search);
+    RUN_TEST(test_init_baud_search_error_and_cgmi_failure);
+    RUN_TEST(test_init_early_ate_ipr_and_lock_failures);
+    RUN_TEST(test_init_creg_and_sapbr_failure_targets);
     return UNITY_END();
 }
