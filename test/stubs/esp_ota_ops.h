@@ -12,6 +12,7 @@ struct EspOtaHostState {
     esp_partition_t running{};
     esp_partition_t next{};
     const esp_partition_t* boot{nullptr};
+    bool failSetBoot{false};
 
     EspOtaHostState() {
         running.address = 0x10000;
@@ -38,10 +39,17 @@ inline const esp_partition_t* esp_ota_get_boot_partition(void) {
 }
 
 inline esp_err_t esp_ota_set_boot_partition(const esp_partition_t* partition) {
+    auto& st = espOtaHostState();
+    if (st.failSetBoot) {
+        st.failSetBoot = false;
+        return -1;
+    }
     if (!partition) return -1;
-    espOtaHostState().boot = partition;
+    st.boot = partition;
     return ESP_OK;
 }
+
+inline void esp_ota_test_fail_next_set_boot() { espOtaHostState().failSetBoot = true; }
 
 // Слот, который Update.end делает загрузочным (не выполняемый образ).
 inline const esp_partition_t* esp_ota_test_next_partition(void) {
@@ -54,4 +62,5 @@ inline void esp_ota_test_switch_boot_to_next(void) {
 
 inline void esp_ota_test_reset(void) {
     espOtaHostState().boot = &espOtaHostState().running;
+    espOtaHostState().failSetBoot = false;
 }

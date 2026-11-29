@@ -404,6 +404,66 @@ static void test_stream_abort_and_http_session_failures() {
     }
 }
 
+static void test_update_failures_fail_closed() {
+    {
+        OtaHandler ota;
+        ota_stub::failNextBegin();
+        TEST_ASSERT_FALSE(feed(ota, firmwarePacket()));
+        TEST_ASSERT_TRUE(test_log::contains("Update.begin не удался"));
+        TEST_ASSERT_EQUAL_INT(1, ota_stub::beginCount());
+        TEST_ASSERT_EQUAL_INT(0, ota_stub::abortCount());
+        TEST_ASSERT_TRUE(bootIsRunning());
+        TEST_ASSERT_FALSE(ota.streamSucceeded());
+    }
+
+    {
+        ota_stub::reset();
+        OtaHandler ota;
+        ota_stub::failNextWrite();
+        TEST_ASSERT_FALSE(feed(ota, firmwarePacket()));
+        TEST_ASSERT_TRUE(test_log::contains("Update.write не удался"));
+        TEST_ASSERT_EQUAL_INT(1, ota_stub::beginCount());
+        TEST_ASSERT_EQUAL_INT(1, ota_stub::abortCount());
+        TEST_ASSERT_TRUE(bootIsRunning());
+    }
+
+    {
+        ota_stub::reset();
+        OtaHandler ota;
+        ota_stub::failNextEnd();
+        TEST_ASSERT_FALSE(feed(ota, firmwarePacket()));
+        TEST_ASSERT_TRUE(test_log::contains("Update.end после прошивки не удался"));
+        TEST_ASSERT_EQUAL_INT(1, ota_stub::beginCount());
+        TEST_ASSERT_EQUAL_INT(1, ota_stub::endCount());
+        TEST_ASSERT_EQUAL_INT(1, ota_stub::abortCount());
+        TEST_ASSERT_TRUE(bootIsRunning());
+    }
+}
+
+static void test_boot_pin_and_activate_failures() {
+    {
+        ota_stub::reset();
+        OtaHandler ota;
+        esp_ota_test_fail_next_set_boot();
+        TEST_ASSERT_FALSE(feed(ota, firmwarePacket()));
+        TEST_ASSERT_TRUE(test_log::contains("закрепить boot после прошивки"));
+        TEST_ASSERT_EQUAL_INT(1, ota_stub::endCount());
+        TEST_ASSERT_TRUE(bootIsRunning());
+        TEST_ASSERT_FALSE(ota.streamSucceeded());
+    }
+
+    {
+        ota_stub::reset();
+        OtaHandler ota;
+        TEST_ASSERT_TRUE(feed(ota, firmwarePacket()));
+        esp_ota_test_fail_next_set_boot();
+        TEST_ASSERT_FALSE(ota.streamFinish());
+        TEST_ASSERT_TRUE(test_log::contains("активировать новый слот boot"));
+        TEST_ASSERT_TRUE(bootIsRunning());
+        TEST_ASSERT_FALSE(ota.streamSucceeded());
+    }
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_tail_rejects_config_and_program);
@@ -418,6 +478,8 @@ int main(int, char**) {
     RUN_TEST(test_incomplete_firmware_and_tail);
     RUN_TEST(test_tail_name_normalization_empty_file_and_long_name);
     RUN_TEST(test_stream_abort_and_http_session_failures);
+    RUN_TEST(test_update_failures_fail_closed);
+    RUN_TEST(test_boot_pin_and_activate_failures);
 #if defined(OTA_TEST_HAS_THREADS)
     RUN_TEST(test_ring_stress_producer_consumer_keeps_all_bytes);
 #endif
