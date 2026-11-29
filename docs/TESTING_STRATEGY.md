@@ -22,7 +22,7 @@
 | `ProgramExecutor` | стартер, порядок реле, аварийное завершение, preemption | расширено |
 | `MqttClient.Commands` | валидация команд, id-ring, ответы, вытеснение запуска | 100% строк |
 | `FsManager.Atomic/Health` | атомарная запись, `.bak`, восстановление конфига, GC | 83% / 100% строк |
-| `GsmController` FSM/URC | регистрация, GPRS, CALL/SMS, таймауты, сброс | URC 100%, GPRS 100%, update 100%, READY/ERROR 87%, NTP 86%, Core 87%, INIT 75%, Bringup 58%, регистрация 85% |
+| `GsmController` FSM/URC | регистрация, GPRS, CALL/SMS, таймауты, сброс | URC 100%, GPRS 100%, update 100%, READY/ERROR 87%, NTP 86%, Core 87%, INIT 75%, Voice 70%, Bringup 58%, регистрация 85% |
 | `OTA` | хвост образа, слот boot, отказ записи | частично |
 | SSE/UI-контракты | форма событий и отсутствие регрессий UI | отложено |
 

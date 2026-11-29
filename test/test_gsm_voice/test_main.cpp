@@ -76,8 +76,15 @@ struct GsmVoiceTestAccess {
     }
 
     static void tickAt(GsmController& gsm) { gsm._stack.at.tick(millis()); }
+    static void atByte(GsmController& gsm, char c) { gsm._stack.at.onByte(c); }
+    static void drain(GsmController& gsm) { gsm.drainAtResult_(); }
+    static void notifyDrained(GsmController& gsm) { gsm.notifyMqttDrainedForServiceEpoch(); }
 
     static GsmController::VoicePhase phase(const GsmController& gsm) { return gsm._voicePhase; }
+    static GsmController::VoiceKind kind(const GsmController& gsm) { return gsm._voiceKind; }
+    static const char* phone(const GsmController& gsm) { return gsm._voicePhone; }
+    static bool resultReady(const GsmController& gsm) { return gsm._voiceResultReady; }
+    static bool resultOk(const GsmController& gsm) { return gsm._voiceResultOk; }
 
     static bool pendingValid(const GsmController& gsm) { return gsm._voicePendingProgramValid; }
 };
@@ -187,11 +194,130 @@ static void test_dtmf_during_starter_step_is_taken_for_start_same_tick() {
     TEST_ASSERT_EQUAL_INT(1, ExecutorTestProbe::starts);
 }
 
+static void test_request_call_owner_guards_and_success() {
+    {
+        GsmController gsm;
+        GsmVoiceTestAccess::armReady(gsm, false);
+        TEST_ASSERT_FALSE(gsm.requestCallOwner());
+        TEST_ASSERT_EQUAL_INT((int)GsmController::VoicePhase::Idle,
+                              (int)GsmVoiceTestAccess::phase(gsm));
+    }
+
+    strlcpy(config.testBase().gsm.owner_phone, "+79991234567",
+            sizeof(config.testBase().gsm.owner_phone));
+    GsmController gsm;
+    GsmVoiceTestAccess::armReady(gsm, false);
+    TEST_ASSERT_TRUE(gsm.requestCallOwner());
+    TEST_ASSERT_EQUAL_INT((int)GsmController::VoiceKind::OutCall,
+                          (int)GsmVoiceTestAccess::kind(gsm));
+    TEST_ASSERT_EQUAL_STRING("+79991234567", GsmVoiceTestAccess::phone(gsm));
+    TEST_ASSERT_EQUAL_INT((int)GsmController::VoicePhase::NeedMqttDrain,
+                          (int)GsmVoiceTestAccess::phase(gsm));
+    TEST_ASSERT_FALSE(gsm.requestCallOwner());
+
+    GsmVoiceTestAccess::notifyDrained(gsm);
+    GsmVoiceTestAccess::service(gsm);
+    TEST_ASSERT_EQUAL_INT((int)GsmController::VoicePhase::DialSend,
+                          (int)GsmVoiceTestAccess::phase(gsm));
+    GsmVoiceTestAccess::service(gsm);
+    GsmVoiceTestAccess::tickAt(gsm);
+    TEST_ASSERT_NOT_NULL(strstr(Serial.tx(), "ATD+79991234567;"));
+    TEST_ASSERT_EQUAL_INT((int)GsmController::VoicePhase::DialWaitOk,
+                          (int)GsmVoiceTestAccess::phase(gsm));
+    TEST_ASSERT_TRUE(GsmVoiceTestAccess::pumpOk(gsm));
+    GsmVoiceTestAccess::service(gsm);
+    TEST_ASSERT_EQUAL_INT((int)GsmController::VoicePhase::DialRing,
+                          (int)GsmVoiceTestAccess::phase(gsm));
+
+    test_clock::advance(Gsm::VOICE_CLCC_POLL_MS + 1);
+    GsmVoiceTestAccess::service(gsm);
+    GsmVoiceTestAccess::tickAt(gsm);
+    TEST_ASSERT_NOT_NULL(strstr(Serial.tx(), "AT+CLCC"));
+    GsmVoiceTestAccess::rx(gsm, "+CLCC: 1,0,0");
+    GsmVoiceTestAccess::service(gsm);
+    TEST_ASSERT_EQUAL_INT((int)GsmController::VoicePhase::HangupSend,
+                          (int)GsmVoiceTestAccess::phase(gsm));
+    TEST_ASSERT_TRUE(GsmVoiceTestAccess::pumpOk(gsm));
+    GsmVoiceTestAccess::service(gsm);
+    GsmVoiceTestAccess::tickAt(gsm);
+    TEST_ASSERT_NOT_NULL(strstr(Serial.tx(), "ATH"));
+    TEST_ASSERT_EQUAL_INT((int)GsmController::VoicePhase::HangupWait,
+                          (int)GsmVoiceTestAccess::phase(gsm));
+    TEST_ASSERT_TRUE(GsmVoiceTestAccess::pumpOk(gsm));
+    GsmVoiceTestAccess::service(gsm);
+    GsmVoiceTestAccess::service(gsm);
+    TEST_ASSERT_EQUAL_INT((int)GsmController::VoicePhase::Idle,
+                          (int)GsmVoiceTestAccess::phase(gsm));
+    TEST_ASSERT_TRUE(GsmVoiceTestAccess::resultReady(gsm));
+    TEST_ASSERT_TRUE(GsmVoiceTestAccess::resultOk(gsm));
+    bool ok = false;
+    TEST_ASSERT_TRUE(gsm.takeVoiceOpResult(ok));
+    TEST_ASSERT_TRUE(ok);
+}
+
+static void test_request_sms_owner_guards_and_success() {
+    strlcpy(config.testBase().gsm.owner_phone, "+79991234567",
+            sizeof(config.testBase().gsm.owner_phone));
+
+    {
+        GsmController gsm;
+        GsmVoiceTestAccess::armReady(gsm, false);
+        TEST_ASSERT_FALSE(gsm.requestSmsOwner(nullptr));
+        TEST_ASSERT_FALSE(gsm.requestSmsOwner(""));
+    }
+
+    GsmController gsm;
+    GsmVoiceTestAccess::armReady(gsm, false);
+    TEST_ASSERT_TRUE(gsm.requestSmsOwner("hello"));
+    TEST_ASSERT_EQUAL_INT((int)GsmController::VoiceKind::OutSms,
+                          (int)GsmVoiceTestAccess::kind(gsm));
+    TEST_ASSERT_EQUAL_INT((int)GsmController::VoicePhase::NeedMqttDrain,
+                          (int)GsmVoiceTestAccess::phase(gsm));
+    TEST_ASSERT_FALSE(gsm.requestSmsOwner("again"));
+
+    GsmVoiceTestAccess::notifyDrained(gsm);
+    GsmVoiceTestAccess::service(gsm);
+    TEST_ASSERT_EQUAL_INT((int)GsmController::VoicePhase::CmgsCmgfSend,
+                          (int)GsmVoiceTestAccess::phase(gsm));
+    GsmVoiceTestAccess::service(gsm);
+    TEST_ASSERT_EQUAL_INT((int)GsmController::VoicePhase::CmgsCmgfWait,
+                          (int)GsmVoiceTestAccess::phase(gsm));
+    GsmVoiceTestAccess::tickAt(gsm);
+    TEST_ASSERT_NOT_NULL(strstr(Serial.tx(), "AT+CMGF=1"));
+    TEST_ASSERT_TRUE(GsmVoiceTestAccess::pumpOk(gsm));
+    GsmVoiceTestAccess::service(gsm);
+    TEST_ASSERT_EQUAL_INT((int)GsmController::VoicePhase::CmgsSend,
+                          (int)GsmVoiceTestAccess::phase(gsm));
+
+    GsmVoiceTestAccess::service(gsm);
+    GsmVoiceTestAccess::tickAt(gsm);
+    TEST_ASSERT_NOT_NULL(strstr(Serial.tx(), "AT+CMGS=\"+79991234567\""));
+    GsmVoiceTestAccess::atByte(gsm, '>');
+    GsmVoiceTestAccess::drain(gsm);
+    GsmVoiceTestAccess::service(gsm);
+    TEST_ASSERT_EQUAL_INT((int)GsmController::VoicePhase::CmgsSendBody,
+                          (int)GsmVoiceTestAccess::phase(gsm));
+    GsmVoiceTestAccess::service(gsm);
+    TEST_ASSERT_EQUAL_INT((int)GsmController::VoicePhase::CmgsWaitOk,
+                          (int)GsmVoiceTestAccess::phase(gsm));
+    GsmVoiceTestAccess::rx(gsm, "OK");
+    GsmVoiceTestAccess::service(gsm);
+    GsmVoiceTestAccess::service(gsm);
+
+    bool ok = false;
+    TEST_ASSERT_TRUE(gsm.takeVoiceOpResult(ok));
+    TEST_ASSERT_TRUE(ok);
+    TEST_ASSERT_EQUAL_INT((int)GsmController::VoicePhase::Idle,
+                          (int)GsmVoiceTestAccess::phase(gsm));
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_hangup_send_deadline_does_not_start_program);
     RUN_TEST(test_sms_wait_ok_ignores_voice_epoch_ceiling);
     RUN_TEST(test_ring_during_mqtt_drains_cip_before_answer);
     RUN_TEST(test_dtmf_during_starter_step_is_taken_for_start_same_tick);
+    RUN_TEST(test_request_call_owner_guards_and_success);
+    RUN_TEST(test_request_sms_owner_guards_and_success);
     return UNITY_END();
 }
