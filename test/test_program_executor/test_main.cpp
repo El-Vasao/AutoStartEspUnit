@@ -8,6 +8,7 @@
 #include "config/Config.h"
 #include "core/Core.h"
 #include "core/ErrorManager.h"
+#include "gsm/GsmController.h"
 #include "io/DigitalInputs.h"
 #include "io/RelayController.h"
 #include "io/SensorsController.h"
@@ -27,6 +28,81 @@ static CompiledStep step(ActionId action, uint8_t relayId, uint32_t ms) {
 static BaseConfig s_pristine;
 static bool s_havePristine = false;
 
+// Доступ к голосовому автомату для проверки CALL_OWNER/SMS_OWNER без реального модема.
+struct GsmVoiceTestAccess {
+    static void reset(GsmController& gsm) {
+        gsm._state = GsmState::IDLE;
+        gsm._voiceKind = GsmController::VoiceKind::None;
+        gsm._voicePhase = GsmController::VoicePhase::Idle;
+        gsm._voiceResultReady = false;
+        gsm._voiceResultOk = false;
+        gsm._voicePendingProgramValid = false;
+    }
+
+    static void ready(GsmController& gsm) {
+        gsm._state = GsmState::READY;
+        gsm._voicePhase = GsmController::VoicePhase::Idle;
+    }
+
+    static void complete(GsmController& gsm, bool ok) {
+        gsm._voiceResultReady = true;
+        gsm._voiceResultOk = ok;
+    }
+};
+
+static void configureTimedStart(uint8_t blockId, uint8_t attempts) {
+    BaseConfig& base = config.testBase();
+    base.vehicle.start_method = StartMethod::Timed;
+    base.vehicle.starter_relay_id = 3;
+    base.vehicle.starter_attempts = attempts;
+    base.vehicle.starter_max_time_sec = 5;
+    base.vehicle.starter_crank_time_sec = 1.0f;
+    base.vehicle.wait_after_start_sec = 1;
+    base.vehicle.starter_retry_pause_sec = 1;
+    base.vehicle.start_block_input_id = blockId;
+    base.vehicle.start_input_id = 0;
+}
+
+static void configureInputStart(uint8_t inputId) {
+    BaseConfig& base = config.testBase();
+    configureTimedStart(0, 1);
+    base.vehicle.start_method = StartMethod::Input;
+    base.vehicle.start_input_id = inputId;
+    base.inputs[0].id = 1;
+    base.inputs[0].enabled = true;
+    base.inputs[0].type = InputType::DIGITAL;
+}
+
+static void configureRpmStart(uint8_t inputId) {
+    BaseConfig& base = config.testBase();
+    configureTimedStart(0, 1);
+    base.vehicle.start_method = StartMethod::Rpm;
+    base.vehicle.start_input_id = inputId;
+    base.inputs[0].id = 1;
+    base.inputs[0].enabled = true;
+    base.inputs[0].type = InputType::PULSE_COUNTER;
+    base.inputs[0].pulse.threshold_rpm = 800;
+}
+
+// Сброс сценария внутри одного теста: конфиг, реле, исполнитель и голосовой автомат.
+static void resetScenario() {
+    GsmVoiceTestAccess::reset(core.getGSM());
+    exec().stop();
+    ProgramTestFeed::reset();
+    config.testBase() = s_pristine;
+    test_clock::set(5000);
+    test_gpio::reset();
+    core.getInputs().update();
+    for (uint8_t i = 0; i < HardwareLimits::INPUTS; i++) core.getInputs().setRuntimeEnabled(i, true);
+    CoreTestProbe::engineRunning = false;
+    core.getSensors().testSetVoltage(0.0f, false);
+    core.getSensors().testSetWindowFull(false);
+    core.getErrorManager().clear();
+    test_log::clear();
+    relays().begin();
+    relays().allOff();
+}
+
 void setUp() {
     if (!s_havePristine) {
         s_pristine = config.getBase();
@@ -43,6 +119,8 @@ void setUp() {
     ProgramTestFeed::reset();
     core.getErrorManager().clear();
     CoreRuntimeTestProbe::reset();
+    test_log::clear();
+    GsmVoiceTestAccess::reset(core.getGSM());
     for (uint8_t i = 0; i < HardwareLimits::INPUTS; i++) core.getInputs().setRuntimeEnabled(i, true);
     core.getSensors().testSetVoltage(0.0f, false);
     core.getSensors().testSetWindowFull(false);
@@ -53,6 +131,7 @@ void setUp() {
 }
 
 void tearDown() {
+    GsmVoiceTestAccess::reset(core.getGSM());
     config.testBase() = s_pristine;
     relays().allOff();
     ProgramTestFeed::reset();
@@ -374,6 +453,238 @@ static void test_engine_start_already_running_wait_and_blocked() {
     TEST_ASSERT_TRUE(core.getErrorManager().isActive(ErrorCode::START_BLOCKED));
 }
 
+static void test_engine_start_timed_success_cycle() {
+    configureTimedStart(0, 1);
+    core.getSensors().testSetVoltage(12.0f, true);
+    core.getSensors().testSetWindowFull(true);
+    const int resetsBefore = SensorsTestProbe::windowResets;
+
+    const CompiledStep steps[] = {
+        step(ActionId::ENGINE_START, 0, 0),
+        step(ActionId::WAIT, 0, 1000),
+    };
+    ProgramTestFeed::set(steps, 2, "engine-ok");
+    TEST_ASSERT_TRUE_MESSAGE(exec().start(1), test_log::last());
+
+    const int8_t starter = relays().starterIndex();
+    TEST_ASSERT_TRUE(starter >= 0);
+    TEST_ASSERT_TRUE(relays().getState((uint8_t)starter));
+    TEST_ASSERT_TRUE(exec().isInStarterStep());
+
+    test_clock::advance(1000);
+    exec().update();
+    TEST_ASSERT_FALSE(relays().getState((uint8_t)starter));
+    TEST_ASSERT_EQUAL_INT(resetsBefore + 1, SensorsTestProbe::windowResets);
+
+    core.getSensors().testSetVoltage(14.0f, true);
+    core.getSensors().testSetWindowFull(true);
+    test_clock::advance(1000);
+    exec().update();
+
+    TEST_ASSERT_TRUE(exec().isRunning());
+    TEST_ASSERT_EQUAL_UINT8(1, exec().getCurrentStep());
+    TEST_ASSERT_FALSE(exec().isInStarterStep());
+    TEST_ASSERT_FALSE(relays().getState((uint8_t)starter));
+    TEST_ASSERT_FALSE(core.getErrorManager().isActive(ErrorCode::START_FAILED));
+    TEST_ASSERT_TRUE(test_log::contains("attempt 1/1"));
+    exec().stop();
+}
+
+static void test_engine_start_timed_failure_sets_start_failed() {
+    configureTimedStart(0, 1);
+    core.getSensors().testSetVoltage(0.0f, false);
+    core.getSensors().testSetWindowFull(false);
+
+    const CompiledStep engine = step(ActionId::ENGINE_START, 0, 0);
+    ProgramTestFeed::set(&engine, 1, "engine-fail");
+    TEST_ASSERT_TRUE(exec().start(1));
+    TEST_ASSERT_TRUE(exec().isRunning());
+
+    test_clock::advance(60000);
+    exec().update();
+
+    TEST_ASSERT_FALSE(exec().isRunning());
+    TEST_ASSERT_TRUE(core.getErrorManager().isActive(ErrorCode::START_FAILED));
+    TEST_ASSERT_EQUAL_UINT8(0, relays().getMask());
+    TEST_ASSERT_TRUE(test_log::contains("no attempts left"));
+}
+
+static void test_engine_start_rejects_bad_starter_configuration() {
+    const CompiledStep engine = step(ActionId::ENGINE_START, 0, 0);
+
+    configureTimedStart(0, 1);
+    config.testBase().vehicle.starter_relay_id = 9;
+    ProgramTestFeed::set(&engine, 1, "bad-relay");
+    TEST_ASSERT_TRUE(exec().start(1));
+    TEST_ASSERT_FALSE(exec().isRunning());
+    TEST_ASSERT_TRUE(core.getErrorManager().isActive(ErrorCode::PROGRAM_INVALID_REF));
+    TEST_ASSERT_EQUAL_UINT8(0, relays().getMask());
+    resetScenario();
+
+    configureInputStart(99);
+    ProgramTestFeed::set(&engine, 1, "bad-input");
+    TEST_ASSERT_TRUE(exec().start(1));
+    TEST_ASSERT_FALSE(exec().isRunning());
+    TEST_ASSERT_TRUE(core.getErrorManager().isActive(ErrorCode::PROGRAM_INVALID_REF));
+    resetScenario();
+
+    configureInputStart(1);
+    core.getInputs().setRuntimeEnabled(0, false);
+    ProgramTestFeed::set(&engine, 1, "input-off");
+    TEST_ASSERT_TRUE(exec().start(1));
+    TEST_ASSERT_FALSE(exec().isRunning());
+    TEST_ASSERT_TRUE(core.getErrorManager().isActive(ErrorCode::PROGRAM_INVALID_REF));
+}
+
+static void test_engine_start_block_input_rejects_bad_sources() {
+    const CompiledStep engine = step(ActionId::ENGINE_START, 0, 0);
+
+    configureTimedStart(99, 1);
+    ProgramTestFeed::set(&engine, 1, "block-missing");
+    TEST_ASSERT_TRUE(exec().start(1));
+    TEST_ASSERT_FALSE(exec().isRunning());
+    TEST_ASSERT_TRUE(core.getErrorManager().isActive(ErrorCode::START_BLOCKED));
+    resetScenario();
+
+    configureTimedStart(2, 1);
+    config.testBase().inputs[1].type = InputType::PULSE_COUNTER;
+    ProgramTestFeed::set(&engine, 1, "block-pulse");
+    TEST_ASSERT_TRUE(exec().start(1));
+    TEST_ASSERT_FALSE(exec().isRunning());
+    TEST_ASSERT_TRUE(core.getErrorManager().isActive(ErrorCode::START_BLOCKED));
+    resetScenario();
+
+    configureTimedStart(2, 1);
+    core.getInputs().setRuntimeEnabled(1, false);
+    ProgramTestFeed::set(&engine, 1, "block-off");
+    TEST_ASSERT_TRUE(exec().start(1));
+    TEST_ASSERT_FALSE(exec().isRunning());
+    TEST_ASSERT_TRUE(core.getErrorManager().isActive(ErrorCode::START_BLOCKED));
+}
+
+static void test_engine_start_input_condition_and_runtime_disable() {
+    const CompiledStep engine = step(ActionId::ENGINE_START, 0, 0);
+
+    configureInputStart(1);
+    digitalWrite(Pin::INPUT_PINS[0], HIGH);
+    core.getInputs().begin();
+    TEST_ASSERT_TRUE(core.getInputs().getState(0));
+    ProgramTestFeed::set(&engine, 1, "input-run");
+    TEST_ASSERT_TRUE(exec().start(1));
+    TEST_ASSERT_FALSE(exec().isRunning());
+    TEST_ASSERT_EQUAL_UINT8(0, relays().getMask());
+    TEST_ASSERT_TRUE(test_log::contains("engine running"));
+    resetScenario();
+
+    configureInputStart(1);
+    digitalWrite(Pin::INPUT_PINS[0], LOW);
+    core.getInputs().begin();
+    TEST_ASSERT_FALSE(core.getInputs().getState(0));
+    ProgramTestFeed::set(&engine, 1, "input-crank");
+    TEST_ASSERT_TRUE(exec().start(1));
+    TEST_ASSERT_TRUE(exec().isRunning());
+    const int8_t starter = relays().starterIndex();
+    TEST_ASSERT_TRUE(starter >= 0);
+    TEST_ASSERT_TRUE(relays().getState((uint8_t)starter));
+
+    core.getInputs().setRuntimeEnabled(0, false);
+    exec().update();
+    TEST_ASSERT_FALSE(exec().isRunning());
+    TEST_ASSERT_TRUE(core.getErrorManager().isActive(ErrorCode::PROGRAM_INVALID_REF));
+    TEST_ASSERT_EQUAL_UINT8(0, relays().getMask());
+    TEST_ASSERT_TRUE(test_log::contains("start input disabled during engine start"));
+}
+
+static void test_engine_start_rpm_waits_for_condition() {
+    configureRpmStart(1);
+    const CompiledStep engine = step(ActionId::ENGINE_START, 0, 0);
+    ProgramTestFeed::set(&engine, 1, "rpm-crank");
+    TEST_ASSERT_TRUE(exec().start(1));
+
+    TEST_ASSERT_TRUE(exec().isRunning());
+    TEST_ASSERT_TRUE(exec().isInStarterStep());
+    const int8_t starter = relays().starterIndex();
+    TEST_ASSERT_TRUE(starter >= 0);
+    TEST_ASSERT_TRUE(relays().getState((uint8_t)starter));
+    exec().stop();
+}
+
+static void test_engine_start_safety_cut_when_starter_relay_drops() {
+    configureTimedStart(0, 1);
+    core.getSensors().testSetVoltage(12.0f, true);
+    core.getSensors().testSetWindowFull(true);
+    const CompiledStep engine = step(ActionId::ENGINE_START, 0, 0);
+    ProgramTestFeed::set(&engine, 1, "safety-cut");
+    TEST_ASSERT_TRUE(exec().start(1));
+
+    const int8_t starter = relays().starterIndex();
+    TEST_ASSERT_TRUE(starter >= 0);
+    TEST_ASSERT_TRUE(relays().getState((uint8_t)starter));
+    relays().off((uint8_t)starter);
+
+    exec().update();
+    TEST_ASSERT_FALSE(exec().isRunning());
+    TEST_ASSERT_TRUE(core.getErrorManager().isActive(ErrorCode::RELAY_TIMEOUT));
+    TEST_ASSERT_EQUAL_UINT8(0, relays().getMask());
+    TEST_ASSERT_TRUE(test_log::contains("safety cut"));
+}
+
+static void test_update_without_step_table_aborts() {
+    ProgramExecutorTestFlags::set(exec(), 1, true, false);
+    TEST_ASSERT_FALSE(exec().isInStarterStep());
+
+    exec().update();
+    TEST_ASSERT_FALSE(exec().isRunning());
+    TEST_ASSERT_TRUE(core.getErrorManager().isActive(ErrorCode::PROGRAM_ABORTED));
+}
+
+static void test_call_and_sms_owner_results_finish_program() {
+    const CompiledStep call = step(ActionId::CALL_OWNER, 0, 0);
+    CompiledStep sms = step(ActionId::SMS_OWNER, 0, 0);
+    strcpy(sms.message, "hello");
+
+    strlcpy(config.testBase().gsm.owner_phone, "+79991234567", sizeof(config.testBase().gsm.owner_phone));
+    GsmVoiceTestAccess::ready(core.getGSM());
+    ProgramTestFeed::set(&call, 1, "call-ok");
+    TEST_ASSERT_TRUE(exec().start(1));
+    TEST_ASSERT_TRUE(exec().isRunning());
+    GsmVoiceTestAccess::complete(core.getGSM(), true);
+    exec().update();
+    TEST_ASSERT_FALSE(exec().isRunning());
+    TEST_ASSERT_EQUAL_UINT8(1, exec().getLastProgramId());
+    TEST_ASSERT_FALSE(test_log::contains("CALL_OWNER failed"));
+    resetScenario();
+
+    strlcpy(config.testBase().gsm.owner_phone, "+79991234567", sizeof(config.testBase().gsm.owner_phone));
+    GsmVoiceTestAccess::ready(core.getGSM());
+    ProgramTestFeed::set(&call, 1, "call-fail");
+    TEST_ASSERT_TRUE(exec().start(1));
+    GsmVoiceTestAccess::complete(core.getGSM(), false);
+    exec().update();
+    TEST_ASSERT_FALSE(exec().isRunning());
+    TEST_ASSERT_TRUE(test_log::contains("CALL_OWNER failed"));
+    resetScenario();
+
+    strlcpy(config.testBase().gsm.owner_phone, "+79991234567", sizeof(config.testBase().gsm.owner_phone));
+    GsmVoiceTestAccess::ready(core.getGSM());
+    ProgramTestFeed::set(&sms, 1, "sms-ok");
+    TEST_ASSERT_TRUE(exec().start(1));
+    GsmVoiceTestAccess::complete(core.getGSM(), true);
+    exec().update();
+    TEST_ASSERT_FALSE(exec().isRunning());
+    TEST_ASSERT_FALSE(test_log::contains("SMS_OWNER failed"));
+    resetScenario();
+
+    strlcpy(config.testBase().gsm.owner_phone, "+79991234567", sizeof(config.testBase().gsm.owner_phone));
+    GsmVoiceTestAccess::ready(core.getGSM());
+    ProgramTestFeed::set(&sms, 1, "sms-fail");
+    TEST_ASSERT_TRUE(exec().start(1));
+    GsmVoiceTestAccess::complete(core.getGSM(), false);
+    exec().update();
+    TEST_ASSERT_FALSE(exec().isRunning());
+    TEST_ASSERT_TRUE(test_log::contains("SMS_OWNER failed"));
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_steps_run_in_order_then_finish);
@@ -389,5 +700,14 @@ int main(int, char**) {
     RUN_TEST(test_lifecycle_callback_success_and_stop);
     RUN_TEST(test_call_and_sms_rejected_without_phone);
     RUN_TEST(test_engine_start_already_running_wait_and_blocked);
+    RUN_TEST(test_engine_start_timed_success_cycle);
+    RUN_TEST(test_engine_start_timed_failure_sets_start_failed);
+    RUN_TEST(test_engine_start_rejects_bad_starter_configuration);
+    RUN_TEST(test_engine_start_block_input_rejects_bad_sources);
+    RUN_TEST(test_engine_start_input_condition_and_runtime_disable);
+    RUN_TEST(test_engine_start_rpm_waits_for_condition);
+    RUN_TEST(test_engine_start_safety_cut_when_starter_relay_drops);
+    RUN_TEST(test_update_without_step_table_aborts);
+    RUN_TEST(test_call_and_sms_owner_results_finish_program);
     return UNITY_END();
 }
