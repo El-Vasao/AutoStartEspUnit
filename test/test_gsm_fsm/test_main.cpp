@@ -127,6 +127,21 @@ struct GsmFsmTestAccess {
     static bool errorRecoveryCmdPending(const GsmController& gsm) {
         return gsm._errorRecoveryCmdPending;
     }
+    static void serviceTime(GsmController& gsm, uint32_t now) { gsm.serviceTimeSync(now); }
+    static void timeFailStep(GsmController& gsm, const char* why) { gsm.timeFailStep_(why); }
+    static void setTimeStep(GsmController& gsm, GsmController::TimeStep step) { gsm._timeStep = step; }
+    static GsmController::TimeStep timeStep(const GsmController& gsm) { return gsm._timeStep; }
+    static void setTimeCmdSent(GsmController& gsm, bool v) { gsm._timeCmdSent = v; }
+    static bool timeCmdSent(const GsmController& gsm) { return gsm._timeCmdSent; }
+    static void setTimeDeadline(GsmController& gsm, uint32_t v) { gsm._timeDeadlineMs = v; }
+    static void setCclkSnap(GsmController& gsm, const char* s) {
+        strlcpy(gsm._cclkSnap, s ? s : "", sizeof(gsm._cclkSnap));
+    }
+    static void setCipgsmlocSnap(GsmController& gsm, const char* s) {
+        strlcpy(gsm._cipgsmlocSnap, s ? s : "", sizeof(gsm._cipgsmlocSnap));
+    }
+    static void setTimeCclkOnly(GsmController& gsm, bool v) { gsm._timeCclkOnly = v; }
+    static bool timeCclkOnly(const GsmController& gsm) { return gsm._timeCclkOnly; }
     static bool pdpDeact(const GsmController& gsm) { return gsm._pdpDeactSeen; }
     static bool closedSeen(const GsmController& gsm) { return gsm._closedSeen; }
     static const char* cclkSnap(const GsmController& gsm) { return gsm._cclkSnap; }
@@ -1176,6 +1191,212 @@ static void test_error_recovery_cooldown_levels_and_restart() {
     }
 }
 
+static void test_time_sync_cclk_success_and_guards() {
+    GsmController gsm;
+    TEST_ASSERT_FALSE(gsm.requestTimeSync("pool.ntp.org", 3));
+
+    GsmFsmTestAccess::setState(gsm, GsmState::READY);
+    TEST_ASSERT_TRUE(gsm.requestTimeSync("pool.ntp.org", 3));
+    TEST_ASSERT_FALSE(gsm.requestTimeSync("pool.ntp.org", 3));
+
+    Serial.clearTx();
+    GsmFsmTestAccess::serviceTime(gsm, millis());
+    GsmFsmTestAccess::flushTx(gsm);
+    TEST_ASSERT_NOT_NULL(strstr(Serial.tx(), "AT+CCLK?"));
+
+    GsmFsmTestAccess::rx(gsm, "+CCLK: \"26/01/01,12:00:00+12\"");
+    GsmFsmTestAccess::acceptOk(gsm);
+    GsmFsmTestAccess::serviceTime(gsm, millis());
+
+    time_t epoch = 0;
+    GsmController::TimeSource source = GsmController::TimeSource::None;
+    int8_t tz = 0;
+    bool tzValid = false;
+    TEST_ASSERT_TRUE(gsm.takeTimeEpochUtc(epoch, &source, &tz, &tzValid));
+    TEST_ASSERT_EQUAL_INT((int)GsmController::TimeSource::Cclk, (int)source);
+    TEST_ASSERT_GREATER_THAN(0, (long)epoch);
+    TEST_ASSERT_TRUE(tzValid);
+    TEST_ASSERT_EQUAL_INT8(3, tz);
+    TEST_ASSERT_FALSE(gsm.takeTimeEpochUtc(epoch, &source, &tz, &tzValid));
+
+    uint8_t mask = 0;
+    TEST_ASSERT_FALSE(gsm.takeTimeSyncFail(mask));
+}
+
+static void test_time_sync_cclk_lite_soft_miss_and_guards() {
+    GsmController gsm;
+    GsmFsmTestAccess::setState(gsm, GsmState::READY);
+    TEST_ASSERT_TRUE(gsm.requestCclkProbe(2));
+    TEST_ASSERT_TRUE(GsmFsmTestAccess::timeCclkOnly(gsm));
+    TEST_ASSERT_FALSE(gsm.requestCclkProbe(2));
+
+    Serial.clearTx();
+    GsmFsmTestAccess::serviceTime(gsm, millis());
+    GsmFsmTestAccess::flushTx(gsm);
+    TEST_ASSERT_NOT_NULL(strstr(Serial.tx(), "AT+CCLK?"));
+
+    test_clock::advance(Gsm::CCLK_TIMEOUT_MS + 1);
+    GsmFsmTestAccess::update(gsm);
+    TEST_ASSERT_EQUAL_INT((int)GsmController::TimeStep::Idle,
+                          (int)GsmFsmTestAccess::timeStep(gsm));
+    TEST_ASSERT_FALSE(GsmFsmTestAccess::timeCclkOnly(gsm));
+    TEST_ASSERT_TRUE(test_log::contains("CCLK-lite miss"));
+
+    time_t epoch = 0;
+    TEST_ASSERT_FALSE(gsm.takeTimeEpochUtc(epoch));
+    uint8_t mask = 0;
+    TEST_ASSERT_FALSE(gsm.takeTimeSyncFail(mask));
+}
+
+static void test_time_sync_cipgsmloc_success() {
+    GsmController gsm;
+    GsmFsmTestAccess::setState(gsm, GsmState::READY);
+    TEST_ASSERT_TRUE(gsm.requestTimeSync("pool.ntp.org", 3));
+
+    GsmFsmTestAccess::serviceTime(gsm, millis());
+    GsmFsmTestAccess::acceptOk(gsm);
+    GsmFsmTestAccess::serviceTime(gsm, millis());
+    TEST_ASSERT_EQUAL_INT((int)GsmController::TimeStep::Cipshut,
+                          (int)GsmFsmTestAccess::timeStep(gsm));
+
+    GsmFsmTestAccess::serviceTime(gsm, millis());
+    GsmFsmTestAccess::acceptOk(gsm);
+    GsmFsmTestAccess::serviceTime(gsm, millis());
+    TEST_ASSERT_EQUAL_INT((int)GsmController::TimeStep::Cipgsmloc,
+                          (int)GsmFsmTestAccess::timeStep(gsm));
+
+    GsmFsmTestAccess::serviceTime(gsm, millis());
+    GsmFsmTestAccess::acceptOk(gsm);
+    GsmFsmTestAccess::serviceTime(gsm, millis());
+    TEST_ASSERT_EQUAL_INT((int)GsmController::TimeStep::WaitCipgsmlocUrc,
+                          (int)GsmFsmTestAccess::timeStep(gsm));
+
+    GsmFsmTestAccess::rx(gsm, "+CIPGSMLOC: 0,2026/01/01,12:00:00");
+    GsmFsmTestAccess::serviceTime(gsm, millis());
+
+    time_t epoch = 0;
+    GsmController::TimeSource source = GsmController::TimeSource::None;
+    TEST_ASSERT_TRUE(gsm.takeTimeEpochUtc(epoch, &source));
+    TEST_ASSERT_EQUAL_INT((int)GsmController::TimeSource::Cipgsmloc, (int)source);
+    TEST_ASSERT_GREATER_THAN(0, (long)epoch);
+}
+
+static void test_time_sync_cntp_success() {
+    GsmController gsm;
+    GsmFsmTestAccess::setState(gsm, GsmState::READY);
+    TEST_ASSERT_TRUE(gsm.requestTimeSync("pool.ntp.org", 0));
+
+    GsmFsmTestAccess::serviceTime(gsm, millis());
+    GsmFsmTestAccess::acceptOk(gsm);
+    GsmFsmTestAccess::serviceTime(gsm, millis()); // CCLK stale -> CIPSHUT
+    GsmFsmTestAccess::serviceTime(gsm, millis()); // send CIPSHUT
+    GsmFsmTestAccess::acceptOk(gsm);
+    GsmFsmTestAccess::serviceTime(gsm, millis()); // -> CIPGSMLOC
+    GsmFsmTestAccess::serviceTime(gsm, millis()); // send CIPGSMLOC
+    GsmFsmTestAccess::acceptOk(gsm);
+    GsmFsmTestAccess::serviceTime(gsm, millis()); // -> WaitCipgsmlocUrc
+
+    test_clock::advance(Gsm::CIPGSMLOC_URC_GRACE_MS + 1);
+    GsmFsmTestAccess::serviceTime(gsm, millis()); // no URC -> CNTPCID
+    TEST_ASSERT_EQUAL_INT((int)GsmController::TimeStep::Cntpcid,
+                          (int)GsmFsmTestAccess::timeStep(gsm));
+
+    Serial.clearTx();
+    GsmFsmTestAccess::serviceTime(gsm, millis());
+    GsmFsmTestAccess::flushTx(gsm);
+    TEST_ASSERT_NOT_NULL(strstr(Serial.tx(), "AT+CNTPCID=1"));
+    GsmFsmTestAccess::acceptOk(gsm);
+    GsmFsmTestAccess::serviceTime(gsm, millis());
+
+    Serial.clearTx();
+    GsmFsmTestAccess::serviceTime(gsm, millis());
+    GsmFsmTestAccess::flushTx(gsm);
+    TEST_ASSERT_NOT_NULL(strstr(Serial.tx(), "AT+CNTP=\"pool.ntp.org\""));
+    GsmFsmTestAccess::acceptOk(gsm);
+    GsmFsmTestAccess::serviceTime(gsm, millis()); // -> CntpRun
+
+    Serial.clearTx();
+    GsmFsmTestAccess::serviceTime(gsm, millis());
+    GsmFsmTestAccess::flushTx(gsm);
+    TEST_ASSERT_NOT_NULL(strstr(Serial.tx(), "AT+CNTP\r"));
+    GsmFsmTestAccess::acceptOk(gsm);
+    GsmFsmTestAccess::serviceTime(gsm, millis()); // -> WaitCntpUrc
+
+    GsmFsmTestAccess::rx(gsm, "+CNTP: 1");
+    GsmFsmTestAccess::serviceTime(gsm, millis());
+    TEST_ASSERT_EQUAL_INT((int)GsmController::TimeStep::CclkAfterCntp,
+                          (int)GsmFsmTestAccess::timeStep(gsm));
+
+    GsmFsmTestAccess::serviceTime(gsm, millis());
+    GsmFsmTestAccess::rx(gsm, "+CCLK: \"26/01/01,12:00:00+12\"");
+    GsmFsmTestAccess::acceptOk(gsm);
+    GsmFsmTestAccess::serviceTime(gsm, millis());
+
+    time_t epoch = 0;
+    GsmController::TimeSource source = GsmController::TimeSource::None;
+    TEST_ASSERT_TRUE(gsm.takeTimeEpochUtc(epoch, &source));
+    TEST_ASSERT_EQUAL_INT((int)GsmController::TimeSource::Cntp, (int)source);
+    TEST_ASSERT_GREATER_THAN(0, (long)epoch);
+}
+
+static void test_time_sync_failure_masks() {
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::setState(gsm, GsmState::READY);
+        TEST_ASSERT_TRUE(gsm.requestTimeSync("", 0));
+
+        GsmFsmTestAccess::serviceTime(gsm, millis());
+        GsmFsmTestAccess::acceptOk(gsm);
+        GsmFsmTestAccess::serviceTime(gsm, millis()); // -> CIPSHUT
+        GsmFsmTestAccess::serviceTime(gsm, millis());
+        GsmFsmTestAccess::acceptOk(gsm);
+        GsmFsmTestAccess::serviceTime(gsm, millis()); // -> CIPGSMLOC
+        GsmFsmTestAccess::serviceTime(gsm, millis());
+        GsmFsmTestAccess::acceptOk(gsm);
+        GsmFsmTestAccess::serviceTime(gsm, millis()); // -> Wait
+        test_clock::advance(Gsm::CIPGSMLOC_URC_GRACE_MS + 1);
+        GsmFsmTestAccess::serviceTime(gsm, millis()); // no server -> fail
+
+        uint8_t mask = 0;
+        TEST_ASSERT_TRUE(gsm.takeTimeSyncFail(mask));
+        TEST_ASSERT_EQUAL_UINT8((uint8_t)GsmController::TimeFailCipgsmloc, mask);
+        time_t epoch = 0;
+        TEST_ASSERT_FALSE(gsm.takeTimeEpochUtc(epoch));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::setTimeStep(gsm, GsmController::TimeStep::CclkProbe);
+        GsmFsmTestAccess::timeFailStep(gsm, "cclk");
+        uint8_t mask = 0;
+        TEST_ASSERT_TRUE(gsm.takeTimeSyncFail(mask));
+        TEST_ASSERT_EQUAL_UINT8((uint8_t)GsmController::TimeFailCclk, mask);
+    }
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::setTimeStep(gsm, GsmController::TimeStep::Cipshut);
+        GsmFsmTestAccess::timeFailStep(gsm, "cip");
+        uint8_t mask = 0;
+        TEST_ASSERT_TRUE(gsm.takeTimeSyncFail(mask));
+        TEST_ASSERT_EQUAL_UINT8((uint8_t)GsmController::TimeFailCipgsmloc, mask);
+    }
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::setTimeStep(gsm, GsmController::TimeStep::Cntpcid);
+        GsmFsmTestAccess::timeFailStep(gsm, "cntp");
+        uint8_t mask = 0;
+        TEST_ASSERT_TRUE(gsm.takeTimeSyncFail(mask));
+        TEST_ASSERT_EQUAL_UINT8((uint8_t)GsmController::TimeFailCntp, mask);
+    }
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::setTimeStep(gsm, GsmController::TimeStep::Idle);
+        GsmFsmTestAccess::timeFailStep(gsm, "idle");
+        uint8_t mask = 0;
+        TEST_ASSERT_FALSE(gsm.takeTimeSyncFail(mask));
+    }
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_creg_home_moves_to_gprs_setup);
@@ -1199,5 +1420,10 @@ int main(int, char**) {
     RUN_TEST(test_ready_reattach_apn_and_diagnostics);
     RUN_TEST(test_ready_user_reboot_and_service_busy);
     RUN_TEST(test_error_recovery_cooldown_levels_and_restart);
+    RUN_TEST(test_time_sync_cclk_success_and_guards);
+    RUN_TEST(test_time_sync_cclk_lite_soft_miss_and_guards);
+    RUN_TEST(test_time_sync_cipgsmloc_success);
+    RUN_TEST(test_time_sync_cntp_success);
+    RUN_TEST(test_time_sync_failure_masks);
     return UNITY_END();
 }
