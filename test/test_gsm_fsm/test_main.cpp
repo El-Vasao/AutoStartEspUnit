@@ -79,7 +79,9 @@ struct GsmFsmTestAccess {
     static uint16_t cmdId(const GsmController& gsm) { return gsm._cmdId; }
     static void bumpCmdId(GsmController& gsm) { gsm._cmdId++; }
     static int16_t signal(const GsmController& gsm) { return gsm._signal; }
+    static void setSignal(GsmController& gsm, int16_t v) { gsm._signal = v; }
     static int16_t signalBer(const GsmController& gsm) { return gsm._signalBer; }
+    static void setSignalBer(GsmController& gsm, int16_t v) { gsm._signalBer = v; }
     static const char* operatorName(const GsmController& gsm) { return gsm._operator; }
     static bool ntpOk(const GsmController& gsm) { return gsm._ntpUrcOk; }
     static bool ntpFail(const GsmController& gsm) { return gsm._ntpUrcFail; }
@@ -142,6 +144,40 @@ struct GsmFsmTestAccess {
     }
     static void setTimeCclkOnly(GsmController& gsm, bool v) { gsm._timeCclkOnly = v; }
     static bool timeCclkOnly(const GsmController& gsm) { return gsm._timeCclkOnly; }
+    static void clearResponse(GsmController& gsm) { gsm.clearResponse(); }
+    static void logRxSnippet(GsmController& gsm, const char* tag) { gsm.logRxSnippet(tag); }
+    static void flushInput(GsmController& gsm) { gsm.flushInput(); }
+    static void appendResponse(GsmController& gsm, char c) { gsm.appendResponseChar(c); }
+    static bool responseContains(const GsmController& gsm, const char* needle) {
+        return gsm.responseContains(needle);
+    }
+    static bool cgmiOk(const GsmController& gsm) { return gsm.gsmCgmiResponseManufacturerOk(); }
+    static bool parseIpr(const GsmController& gsm, uint32_t& baud) {
+        return gsm.gsmParseStoredIprBaud(baud);
+    }
+    static void clearBringupErrors(GsmController& gsm) { gsm.clearGsmBringupErrors_(); }
+    static ErrorCode classifyBearerFail(const GsmController& gsm) { return gsm.classifyBearerFail_(); }
+    static void clearReattachBackoff(GsmController& gsm) { gsm.clearReattachBackoff(); }
+    static void pollModemRx(GsmController& gsm) { gsm.pollModemRx(); }
+    static void leaveReady(GsmController& gsm, const char* why) { gsm.leaveReadyForReattach_(why); }
+    static void stop(GsmController& gsm) { gsm.stop(); }
+    static void resetSessionAfterStop(GsmController& gsm) { gsm.gsmResetSessionAfterStop(); }
+    static void noteModemSoftReboot(GsmController& gsm, bool cfunDone) {
+        gsm.gsmNoteModemSoftReboot(cfunDone);
+    }
+    static void openUart(GsmController& gsm, uint32_t baud) { gsm.gsmOpenUart(baud); }
+    static uint32_t baud(const GsmController& gsm) { return gsm._baud; }
+    static void changeState(GsmController& gsm, GsmState state) { gsm.changeState(state); }
+    static bool sendAt(GsmController& gsm, const char* cmd, const char* tag,
+                       AwaitKind kind, uint32_t timeoutMs) {
+        return gsm.sendAt(cmd, tag, kind, timeoutMs);
+    }
+    static uint32_t reattachCooldown(const GsmController& gsm) {
+        return gsm._reattachCooldownUntilMs;
+    }
+    static uint8_t reattachBackoffStep(const GsmController& gsm) {
+        return gsm._reattachBackoffStep;
+    }
     static bool pdpDeact(const GsmController& gsm) { return gsm._pdpDeactSeen; }
     static bool closedSeen(const GsmController& gsm) { return gsm._closedSeen; }
     static const char* cclkSnap(const GsmController& gsm) { return gsm._cclkSnap; }
@@ -1397,6 +1433,219 @@ static void test_time_sync_failure_masks() {
     }
 }
 
+static void test_core_state_strings_and_response_ring() {
+    GsmController gsm;
+    TEST_ASSERT_EQUAL_STRING("IDLE", gsm.getStateString());
+
+    const GsmState states[] = {
+        GsmState::IDLE,
+        GsmState::INIT,
+        GsmState::REGISTERING,
+        GsmState::GPRS_SETUP,
+        GsmState::GPRS_ATTACH,
+        GsmState::GPRS_GETIP,
+        GsmState::READY,
+        GsmState::ERROR,
+    };
+    const char* names[] = {"IDLE", "INIT", "REGISTERING", "GPRS_SETUP",
+                           "GPRS_ATTACH", "GPRS_GETIP", "READY", "ERROR"};
+    for (size_t i = 0; i < sizeof(states) / sizeof(states[0]); i++) {
+        GsmFsmTestAccess::setState(gsm, states[i]);
+        TEST_ASSERT_EQUAL_STRING(names[i], gsm.getStateString());
+    }
+    GsmFsmTestAccess::setState(gsm, static_cast<GsmState>(255));
+    TEST_ASSERT_EQUAL_STRING("UNKNOWN", gsm.getStateString());
+
+    GsmFsmTestAccess::clearResponse(gsm);
+    TEST_ASSERT_FALSE(GsmFsmTestAccess::responseContains(gsm, nullptr));
+    TEST_ASSERT_FALSE(GsmFsmTestAccess::responseContains(gsm, ""));
+    TEST_ASSERT_FALSE(GsmFsmTestAccess::responseContains(gsm, "OK"));
+    GsmFsmTestAccess::appendResponse(gsm, 'O');
+    GsmFsmTestAccess::appendResponse(gsm, 'K');
+    TEST_ASSERT_TRUE(GsmFsmTestAccess::responseContains(gsm, "OK"));
+    TEST_ASSERT_FALSE(GsmFsmTestAccess::responseContains(gsm, "OKOK"));
+
+    for (int i = 0; i < (int)Gsm::RESPONSE_BUFFER_SIZE + 20; i++) {
+        GsmFsmTestAccess::appendResponse(gsm, 'x');
+    }
+    GsmFsmTestAccess::appendResponse(gsm, 'O');
+    GsmFsmTestAccess::appendResponse(gsm, 'K');
+    TEST_ASSERT_TRUE(GsmFsmTestAccess::responseContains(gsm, "OK"));
+    GsmFsmTestAccess::logRxSnippet(gsm, "ring");
+    GsmFsmTestAccess::flushInput(gsm);
+
+    GsmFsmTestAccess::clearResponse(gsm);
+    for (const char* p = "SIMCOM"; *p; ++p) GsmFsmTestAccess::appendResponse(gsm, *p);
+    for (const char* p = "OK"; *p; ++p) GsmFsmTestAccess::appendResponse(gsm, *p);
+    TEST_ASSERT_TRUE(GsmFsmTestAccess::cgmiOk(gsm));
+    GsmFsmTestAccess::clearResponse(gsm);
+    for (const char* p = "OK"; *p; ++p) GsmFsmTestAccess::appendResponse(gsm, *p);
+    TEST_ASSERT_FALSE(GsmFsmTestAccess::cgmiOk(gsm));
+
+    GsmFsmTestAccess::setState(gsm, GsmState::READY);
+    GsmFsmTestAccess::setTimeStep(gsm, GsmController::TimeStep::CclkProbe);
+    GsmFsmTestAccess::changeState(gsm, GsmState::INIT);
+    uint8_t mask = 0;
+    TEST_ASSERT_TRUE(gsm.takeTimeSyncFail(mask));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)GsmController::TimeFailCclk, mask);
+    TEST_ASSERT_EQUAL_INT((int)GsmInitPhase::HypSendAt, (int)GsmFsmTestAccess::phase(gsm));
+}
+
+static void test_core_ipr_and_bearer_classification() {
+    GsmController gsm;
+    uint32_t baud = 0;
+
+    for (const char* p = "+IPR: 115200"; *p; ++p) GsmFsmTestAccess::appendResponse(gsm, *p);
+    TEST_ASSERT_TRUE(GsmFsmTestAccess::parseIpr(gsm, baud));
+    TEST_ASSERT_EQUAL_UINT32(115200, baud);
+
+    GsmFsmTestAccess::clearResponse(gsm);
+    for (const char* p = "+IPR: 0"; *p; ++p) GsmFsmTestAccess::appendResponse(gsm, *p);
+    TEST_ASSERT_FALSE(GsmFsmTestAccess::parseIpr(gsm, baud));
+
+    GsmFsmTestAccess::clearResponse(gsm);
+    for (const char* p = "+IPR: 5000000"; *p; ++p) GsmFsmTestAccess::appendResponse(gsm, *p);
+    TEST_ASSERT_FALSE(GsmFsmTestAccess::parseIpr(gsm, baud));
+
+    GsmFsmTestAccess::clearResponse(gsm);
+    for (const char* p = "NO IPR"; *p; ++p) GsmFsmTestAccess::appendResponse(gsm, *p);
+    TEST_ASSERT_FALSE(GsmFsmTestAccess::parseIpr(gsm, baud));
+
+    GsmFsmTestAccess::setCregStat(gsm, 0);
+    TEST_ASSERT_EQUAL_INT((int)ErrorCode::GSM_REG_FAIL,
+                          (int)GsmFsmTestAccess::classifyBearerFail(gsm));
+    GsmFsmTestAccess::setCregStat(gsm, 1);
+    GsmFsmTestAccess::setSignalBer(gsm, -1);
+    TEST_ASSERT_EQUAL_INT((int)ErrorCode::GSM_APN_FAIL,
+                          (int)GsmFsmTestAccess::classifyBearerFail(gsm));
+    GsmFsmTestAccess::setSignalBer(gsm, 0);
+    GsmFsmTestAccess::setSignal(gsm, 99);
+    TEST_ASSERT_EQUAL_INT((int)ErrorCode::GSM_REG_FAIL,
+                          (int)GsmFsmTestAccess::classifyBearerFail(gsm));
+    GsmFsmTestAccess::setSignal(gsm, 1);
+    TEST_ASSERT_EQUAL_INT((int)ErrorCode::GSM_REG_FAIL,
+                          (int)GsmFsmTestAccess::classifyBearerFail(gsm));
+    GsmFsmTestAccess::setSignal(gsm, 5);
+    TEST_ASSERT_EQUAL_INT((int)ErrorCode::GSM_APN_FAIL,
+                          (int)GsmFsmTestAccess::classifyBearerFail(gsm));
+    GsmFsmTestAccess::setCregStat(gsm, 5);
+    TEST_ASSERT_EQUAL_INT((int)ErrorCode::GSM_APN_FAIL,
+                          (int)GsmFsmTestAccess::classifyBearerFail(gsm));
+
+    auto& err = core.getErrorManager();
+    err.set(ErrorCode::GSM_NO_RESPONSE);
+    err.set(ErrorCode::GSM_REG_FAIL);
+    err.set(ErrorCode::GSM_APN_FAIL);
+    GsmFsmTestAccess::clearBringupErrors(gsm);
+    TEST_ASSERT_FALSE(err.isActive(ErrorCode::GSM_NO_RESPONSE));
+    TEST_ASSERT_FALSE(err.isActive(ErrorCode::GSM_REG_FAIL));
+    TEST_ASSERT_FALSE(err.isActive(ErrorCode::GSM_APN_FAIL));
+}
+
+static void test_core_leave_ready_and_reattach_backoff() {
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::setState(gsm, GsmState::READY);
+        GsmFsmTestAccess::setSignal(gsm, 15);
+        GsmFsmTestAccess::setSignalBer(gsm, 0);
+        const uint32_t before = millis();
+        GsmFsmTestAccess::leaveReady(gsm, "test");
+        TEST_ASSERT_EQUAL_INT((int)GsmState::GPRS_ATTACH, (int)GsmFsmTestAccess::state(gsm));
+        TEST_ASSERT_EQUAL_UINT8(1, GsmFsmTestAccess::reattachBackoffStep(gsm));
+        TEST_ASSERT_TRUE(GsmFsmTestAccess::reattachCooldown(gsm) >=
+                         before + Gsm::REATTACH_BACKOFF_BASE_MS);
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::setState(gsm, GsmState::READY);
+        GsmFsmTestAccess::setReattachBackoffStep(gsm, 1);
+        GsmFsmTestAccess::setSignal(gsm, 5);
+        GsmFsmTestAccess::setSignalBer(gsm, 0);
+        const uint32_t before = millis();
+        GsmFsmTestAccess::leaveReady(gsm, "weak");
+        TEST_ASSERT_TRUE(GsmFsmTestAccess::reattachCooldown(gsm) >=
+                         before + Gsm::REATTACH_WEAK_RSSI_FLOOR_MS);
+    }
+
+    {
+        GsmConfigGuard guard;
+        GsmController gsm;
+        GsmFsmTestAccess::setState(gsm, GsmState::READY);
+        GsmFsmTestAccess::setApnAppliedValid(gsm, true);
+        strlcpy(config.testBase().gsm.apn, "other", sizeof(config.testBase().gsm.apn));
+        GsmFsmTestAccess::leaveReady(gsm, "apn");
+        TEST_ASSERT_EQUAL_INT((int)GsmState::GPRS_SETUP, (int)GsmFsmTestAccess::state(gsm));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::setReattachBackoffStep(gsm, 3);
+        GsmFsmTestAccess::setReattachCooldown(gsm, 12345);
+        GsmFsmTestAccess::clearReattachBackoff(gsm);
+        TEST_ASSERT_EQUAL_UINT8(0, GsmFsmTestAccess::reattachBackoffStep(gsm));
+        TEST_ASSERT_EQUAL_UINT32(0, GsmFsmTestAccess::reattachCooldown(gsm));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::pollModemRx(gsm);
+    }
+}
+
+static void test_core_sendat_queue_full_and_stop() {
+    {
+        GsmController gsm;
+        for (uint8_t i = 0; i < Gsm::AT_QSIZE; i++) {
+            TEST_ASSERT_TRUE(GsmFsmTestAccess::enqueueAt(
+                gsm, "AT", atExpectMask(AtSession::Expect::Ok)));
+        }
+        TEST_ASSERT_FALSE(GsmFsmTestAccess::sendAt(
+            gsm, "AT+CREG?", nullptr, GsmFsmTestAccess::AwaitKind::OK, 100));
+        TEST_ASSERT_TRUE(test_log::contains("sendAt: queue full"));
+        TEST_ASSERT_EQUAL_INT((int)GsmFsmTestAccess::AwaitKind::NONE,
+                              (int)GsmFsmTestAccess::awaitKind(gsm));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::setState(gsm, GsmState::READY);
+        GsmFsmTestAccess::setSignal(gsm, 17);
+        GsmFsmTestAccess::rx(gsm, "+COPS: 0,0,\"MTS\",7");
+        TEST_ASSERT_EQUAL_STRING("MTS", GsmFsmTestAccess::operatorName(gsm));
+        GsmFsmTestAccess::stop(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmState::IDLE, (int)GsmFsmTestAccess::state(gsm));
+        TEST_ASSERT_EQUAL_INT16(0, GsmFsmTestAccess::signal(gsm));
+        TEST_ASSERT_EQUAL_STRING("", GsmFsmTestAccess::operatorName(gsm));
+        GsmFsmTestAccess::stop(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmState::IDLE, (int)GsmFsmTestAccess::state(gsm));
+    }
+}
+
+static void test_bringup_reset_note_and_open_uart() {
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::armSilentBaud(gsm);
+        GsmFsmTestAccess::setApnAppliedValid(gsm, true);
+        GsmFsmTestAccess::resetSessionAfterStop(gsm);
+        TEST_ASSERT_EQUAL_INT((int)GsmInitPhase::None, (int)GsmFsmTestAccess::phase(gsm));
+        TEST_ASSERT_FALSE(GsmFsmTestAccess::apnMatchesApplied(gsm));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::noteModemSoftReboot(gsm, true);
+        TEST_ASSERT_TRUE(GsmFsmTestAccess::mqttHardDropPending(gsm));
+        TEST_ASSERT_FALSE(GsmFsmTestAccess::apnMatchesApplied(gsm));
+    }
+
+    {
+        GsmController gsm;
+        GsmFsmTestAccess::openUart(gsm, 115200);
+        TEST_ASSERT_EQUAL_UINT32(115200, GsmFsmTestAccess::baud(gsm));
+    }
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_creg_home_moves_to_gprs_setup);
@@ -1425,5 +1674,10 @@ int main(int, char**) {
     RUN_TEST(test_time_sync_cipgsmloc_success);
     RUN_TEST(test_time_sync_cntp_success);
     RUN_TEST(test_time_sync_failure_masks);
+    RUN_TEST(test_core_state_strings_and_response_ring);
+    RUN_TEST(test_core_ipr_and_bearer_classification);
+    RUN_TEST(test_core_leave_ready_and_reattach_backoff);
+    RUN_TEST(test_core_sendat_queue_full_and_stop);
+    RUN_TEST(test_bringup_reset_note_and_open_uart);
     return UNITY_END();
 }
