@@ -88,3 +88,19 @@ struct CoreRuntimeTestProbe {
 struct CoreTestProbe {
     static inline bool engineRunning = false;
 };
+
+// Управление заглушками MqttClient.Core в нативной сборке: команды list/status/hwmap/trigmap
+// должны проверяться и в успешной, и в отказной ветке.
+struct MqttClientTestProbe {
+    static inline bool statusOk = false;
+    static inline bool programsBodyOk = false;
+    static inline bool hwMapBodyOk = false;
+    static inline bool trigMapBodyOk = false;
+
+    static void reset() {
+        statusOk = false;
+        programsBodyOk = false;
+        hwMapBodyOk = false;
+        trigMapBodyOk = false;
+    }
+};

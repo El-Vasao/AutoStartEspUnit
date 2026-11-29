@@ -124,10 +124,10 @@ MqttClient::MqttClient(Client& client)
     _fsm.setPublishCallback(&MqttClient::onPublishThunk, this);
 }
 
-bool MqttClient::publishStatus(bool) { return false; }
-bool MqttClient::publishProgramsBody_() { return false; }
-bool MqttClient::publishHwMapBody_() { return false; }
-bool MqttClient::publishTrigMapBody_() { return false; }
+bool MqttClient::publishStatus(bool) { return MqttClientTestProbe::statusOk; }
+bool MqttClient::publishProgramsBody_() { return MqttClientTestProbe::programsBodyOk; }
+bool MqttClient::publishHwMapBody_() { return MqttClientTestProbe::hwMapBodyOk; }
+bool MqttClient::publishTrigMapBody_() { return MqttClientTestProbe::trigMapBodyOk; }
 
 void MqttClient::disconnect() {
     // Зеркало MqttClient.Core: повторный слив не кладёт второй online=false.
