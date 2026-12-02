@@ -70,6 +70,36 @@ test('save payload keeps a value whose showIf would hide the control', () => {
   assert.equal(saved.vehicle.starter_crank_time_sec, 2.5);
 });
 
+test('save payload keeps disabled start interlock as empty string', () => {
+  const env = createBrowserEnv();
+  env.load('js/app/utils.js');
+  env.load('js/app/stores/settings-ui-schema-store.js');
+  env.APP.preloaded = {
+    settingsUiSchema: {
+      settings: {
+        vehicle: {
+          fields: [
+            {
+              path: 'vehicle.start_block_input_id',
+              type: 'select',
+              valueType: 'string',
+              optionsFrom: 'startBlockInputIds',
+            },
+          ],
+        },
+      },
+    },
+  };
+  env.APP.stores.registerSettingsUiSchemaStore(env.Alpine);
+  env.Alpine.store('settingsUiSchema').load();
+  env.load('js/app/stores/settings-store.js');
+  env.APP.stores.registerSettingsStore(env.Alpine);
+  const settings = env.Alpine.store('settings');
+  settings.vehicle.start_block_input_id = '';
+  const saved = settings.getConfigForSave();
+  assert.equal(saved.vehicle.start_block_input_id, '');
+});
+
 test('uptime going backwards clears the OTA flag and opens the panel', () => {
   const env = createBrowserEnv();
   env.load('js/app/utils.js');

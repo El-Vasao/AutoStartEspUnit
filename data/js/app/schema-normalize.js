@@ -6,7 +6,7 @@
   // optionsFrom sources whose option values are numeric ids.
   const INT_SOURCES = new Set([
     'relays', 'programRelays', 'inputs', 'inputIds', 'digitalInputIds', 'pulseInputIds', 'startInputIds',
-    'sensors', 'sensorIds', 'programs'
+    'startBlockInputIds', 'sensors', 'sensorIds', 'programs'
   ]);
 
   APP.schemaNormalize.inferValueTypeFromField = function inferValueTypeFromField(field) {

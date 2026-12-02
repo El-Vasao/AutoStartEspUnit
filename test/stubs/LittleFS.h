@@ -145,7 +145,21 @@ inline File open(const char* path, const char* mode) {
     auto& st = state();
     if (!writing) {
         auto it = st.files.find(path ? path : "");
-        if (it == st.files.end() || it->second.isDir || !it->second.data) return File();
+        if (it == st.files.end()) return File();
+        if (it->second.isDir) {
+            std::string prefix = path ? path : "";
+            if (!prefix.empty() && prefix.back() == '/') prefix.pop_back();
+            const std::string needle = prefix + "/";
+            std::vector<File::DirChild> children;
+            for (const auto& kv : st.files) {
+                if (kv.first.compare(0, needle.size(), needle) != 0) continue;
+                const std::string rest = kv.first.substr(needle.size());
+                if (rest.empty() || rest.find('/') != std::string::npos) continue;
+                children.push_back(File::DirChild{kv.first, kv.second.data, kv.second.isDir});
+            }
+            return File::adoptDir(path, std::move(children));
+        }
+        if (!it->second.data) return File();
         return File::adopt(it->second.data, false);
     }
     if (!path || !path[0]) return File();

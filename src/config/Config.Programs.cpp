@@ -10,6 +10,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(UNIT_TEST)
+#include "HostFakes.h"
+#endif
+
 using namespace config_storage_internal;
 
 namespace {
@@ -165,6 +169,19 @@ bool Config::writeFactoryPrograms() {
 bool Config::loadProgramCompiled(uint8_t id, CompiledStep* outSteps, uint8_t maxSteps, uint8_t* outCount,
                                  char* outName, size_t outNameSize) {
     if (!outSteps || maxSteps == 0 || !outCount || !outName || outNameSize == 0) return false;
+
+#if defined(UNIT_TEST)
+    // Нативный исполнитель может подставить шаги без JSON на FS (см. ProgramTestFeed).
+    if (ProgramTestFeed::active) {
+        (void)id;
+        if (ProgramTestFeed::count == 0 || ProgramTestFeed::count > maxSteps) return false;
+        memcpy(outSteps, ProgramTestFeed::steps, sizeof(CompiledStep) * ProgramTestFeed::count);
+        *outCount = ProgramTestFeed::count;
+        strncpy(outName, ProgramTestFeed::name, outNameSize - 1);
+        outName[outNameSize - 1] = '\0';
+        return true;
+    }
+#endif
 
     char path[BufferBytes::Fs::PROGRAM_PATH];
     program_json::formatProgramPath(path, sizeof(path), id);

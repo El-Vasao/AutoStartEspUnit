@@ -46,6 +46,7 @@ void setUp() {
     ProgramExecutorTestFlags::set(false, false);
     CoreTestProbe::engineRunning = false;
     TimeTestProbe::reset();
+    TimeTestProbe::useProbe = true;
     SensorsTestProbe::windowResets = 0;
 }
 

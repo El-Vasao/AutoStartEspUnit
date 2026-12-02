@@ -583,11 +583,16 @@ bool parseBaseConfigStreamingFromFile(File& file, BaseConfig& cfg, ParseMode mod
                                       float* outAdcCalibrateVoltage,
                                       uint16_t* outSeenSections) {
     BaseConfigListener listener(cfg);
-    const bool complete = jsonStreamingParseWholeFile(file, listener);
+    bool syntaxError = false;
+    const bool complete = jsonStreamingParseWholeFile(file, listener, &syntaxError);
     if (outHasAdcCalibrate) *outHasAdcCalibrate = listener.hasAdcCalibrate();
     if (outAdcCalibrateVoltage) *outAdcCalibrateVoltage = listener.adcCalibrateVoltage();
     if (outSeenSections) *outSeenSections = listener.seenSections();
-    if (listener.rootNotObject() || !listener.sawRootObject() || listener.failed()) return false;
+    // Синтаксическая ошибка — жёсткий отказ (CONVENTIONS: factory rewrite), даже в Lenient.
+    // Lenient оставляет только обрыв EOF после уже принятого корня без syntax fail.
+    if (listener.rootNotObject() || !listener.sawRootObject() || listener.failed() || syntaxError) {
+        return false;
+    }
     if (!complete && mode == ParseMode::Strict) return false;
     if (listener.extraTrimmed()) {
         logger.log(LogModule::Config, "config arrays trimmed (extra objects: %u)\n",

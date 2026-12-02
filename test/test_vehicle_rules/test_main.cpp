@@ -138,6 +138,17 @@ void test_normalize_unusable_start_input_falls_back_to_timed() {
     TEST_ASSERT_EQUAL((int)StartMethod::Timed, (int)c.vehicle.start_method);
 }
 
+void test_no_block_input_is_allowed() {
+    BaseConfig c = makeCfg();
+    c.vehicle.start_block_input_id = 0; // внешняя блокировка не используется
+    TEST_ASSERT_NULL(vehicle_rules::checkBlockInput(c));
+    TEST_ASSERT_NULL(vehicle_rules::validate(c));
+    notes = 0;
+    TEST_ASSERT_EQUAL_UINT8(0, vehicle_rules::normalize(c, countNote, nullptr));
+    TEST_ASSERT_EQUAL(0, notes);
+    TEST_ASSERT_EQUAL_UINT8(0, c.vehicle.start_block_input_id);
+}
+
 void test_block_input_checks() {
     BaseConfig c = makeCfg();
     c.vehicle.start_block_input_id = 3;
@@ -243,6 +254,7 @@ int main(int, char**) {
     RUN_TEST(test_rpm_method_input_checks);
     RUN_TEST(test_input_method_input_checks);
     RUN_TEST(test_normalize_unusable_start_input_falls_back_to_timed);
+    RUN_TEST(test_no_block_input_is_allowed);
     RUN_TEST(test_block_input_checks);
     RUN_TEST(test_engine_indicator_pulse_needs_threshold);
     RUN_TEST(test_battery_saver_thresholds);

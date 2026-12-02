@@ -13,6 +13,10 @@
 #include <stddef.h>
 #include <string.h>
 
+#if defined(UNIT_TEST)
+#include "HostFakes.h"
+#endif
+
 /**
  * @file TimeSyncManager.cpp
  * @brief Мягкие настенные часы и каскад времени SIM800 (CCLK → CIPSHUT → CIPGSMLOC → CNTP).
@@ -195,9 +199,13 @@ bool TimeSyncManager::isStale() const {
 }
 
 time_t TimeSyncManager::epochUtc() const {
+#if defined(UNIT_TEST)
+    return hostWallGetEpoch();
+#else
     time_t now = 0;
     time(&now);
     return now;
+#endif
 }
 
 int16_t TimeSyncManager::tzOffsetHours() const {
@@ -205,12 +213,24 @@ int16_t TimeSyncManager::tzOffsetHours() const {
 }
 
 bool TimeSyncManager::localBrokenDown(struct tm& out) const {
+#if defined(UNIT_TEST)
+    // BatterySaver и соседние suites подставляют календарный день без settimeofday.
+    if (TimeTestProbe::useProbe) {
+        if (!_synced || !TimeTestProbe::brokenOk) return false;
+        out = TimeTestProbe::local;
+        return true;
+    }
+#endif
     if (!_synced) return false;
     time_t utc = epochUtc();
     const int32_t offSec = (int32_t)tzOffsetHours() * (int32_t)Time::SEC_PER_HOUR;
     time_t local = utc + (time_t)offSec;
+#if defined(UNIT_TEST)
+    return hostWallGmtime(local, out);
+#else
     if (!gmtime_r(&local, &out)) return false;
     return true;
+#endif
 }
 
 void TimeSyncManager::applyEpochUtc(time_t epochUtc, const char* source) {

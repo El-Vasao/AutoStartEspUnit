@@ -14,20 +14,26 @@
 #include "program/ProgramExecutor.h"
 
 HardwareSerial Serial;
-Config config;
+// `Config config` и Config::Config() — из Config.BaseLoadSave.cpp (native filter).
 Core core;
-
-Config::Config() : configCRC(0), loaded(false), lastLoadError_(ErrorCode::NONE) {}
 
 Core::Core() = default;
 
 void Core::logHeapSnapshot(const char*) const {}
+
+void Core::suspendDomainManagersForOta() { DomainOtaProbe::suspends++; }
+
+void Core::restoreDomainManagersAfterOta() { DomainOtaProbe::restores++; }
 
 void Core::feedWatchdog() {}
 
 void Core::cooperate() {}
 
 void Core::reboot() {}
+
+void Core::setRebootRequired(bool) {}
+
+bool Core::isRebootRequired() const { return false; }
 
 void Core::exitOtaToNormalMode() {}
 
@@ -89,19 +95,6 @@ bool Core::getBatterySaverAllowed() const { return true; }
 bool Core::getThermostatAllowed() const { return true; }
 
 void Core::applyWallClockEpoch(uint32_t) {}
-
-bool Config::loadProgramCompiled(uint8_t, CompiledStep* outSteps, uint8_t maxSteps, uint8_t* outCount,
-                                 char* outName, size_t outNameSize) {
-    if (!ProgramTestFeed::active || !outSteps || !outCount) return false;
-    if (ProgramTestFeed::count == 0 || ProgramTestFeed::count > maxSteps) return false;
-    memcpy(outSteps, ProgramTestFeed::steps, sizeof(CompiledStep) * ProgramTestFeed::count);
-    *outCount = ProgramTestFeed::count;
-    if (outName && outNameSize) {
-        strncpy(outName, ProgramTestFeed::name, outNameSize - 1);
-        outName[outNameSize - 1] = '\0';
-    }
-    return true;
-}
 
 void ProgramExecutorTestFlags::set(bool running, bool inStarter) {
     ProgramExecutor& executor = core.getProgramExecutor();

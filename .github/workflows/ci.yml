@@ -22,7 +22,7 @@ jobs:
           PLATFORMIO_BUILD_FLAGS: "--coverage"
         run: pio test -e native
       - name: Coverage
-        run: gcovr -r . --filter src --filter include --exclude test --txt --fail-under-line 15
+        run: gcovr -r . --filter src --filter include --exclude test --txt --fail-under-line 18
       - name: JS tests
         run: node --test "test/js/**/*.test.mjs"
 

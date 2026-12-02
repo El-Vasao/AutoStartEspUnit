@@ -4,6 +4,7 @@
 
 #include "HostFakes.h"
 #include "LogSink.h"
+#include "common/Constants.h"
 #include "common/Pins.h"
 #include "config/Config.h"
 #include "core/Core.h"
@@ -536,6 +537,50 @@ static void test_engine_start_rejects_bad_starter_configuration() {
     TEST_ASSERT_TRUE(core.getErrorManager().isActive(ErrorCode::PROGRAM_INVALID_REF));
 }
 
+static void settleBlockInputActive() {
+    BaseConfig& base = config.testBase();
+    base.inputs[1].id = 2;
+    base.inputs[1].enabled = true;
+    base.inputs[1].type = InputType::DIGITAL;
+    base.inputs[1].active_state = true;
+    core.getInputs().begin();
+    digitalWrite(Pin::INPUT_PINS[1], HIGH);
+    core.getInputs().update();
+    test_clock::advance(Timing::DEBOUNCE_DELAY_MS);
+    core.getInputs().update();
+    TEST_ASSERT_TRUE(core.getInputs().getState(1));
+}
+
+static void test_engine_start_without_block_input_ignores_active_input() {
+    // BEHAVIOR: активная блокировка → START_BLOCKED; start_block_input_id == 0 —
+    // штатный отказ от внешней проверки (в т.ч. если тот же физический вход активен).
+    const CompiledStep engine = step(ActionId::ENGINE_START, 0, 0);
+
+    configureTimedStart(2, 1);
+    settleBlockInputActive();
+    core.getSensors().testSetVoltage(12.0f, true);
+    core.getSensors().testSetWindowFull(true);
+    ProgramTestFeed::set(&engine, 1, "blocked");
+    TEST_ASSERT_TRUE(exec().start(1));
+    TEST_ASSERT_FALSE(exec().isRunning());
+    TEST_ASSERT_EQUAL_UINT8(0, relays().getMask());
+    TEST_ASSERT_TRUE(core.getErrorManager().isActive(ErrorCode::START_BLOCKED));
+    resetScenario();
+
+    configureTimedStart(0, 1);
+    settleBlockInputActive();
+    core.getSensors().testSetVoltage(12.0f, true);
+    core.getSensors().testSetWindowFull(true);
+    ProgramTestFeed::set(&engine, 1, "no-block");
+    TEST_ASSERT_TRUE(exec().start(1));
+    TEST_ASSERT_TRUE(exec().isRunning());
+    TEST_ASSERT_FALSE(core.getErrorManager().isActive(ErrorCode::START_BLOCKED));
+    const int8_t starter = relays().starterIndex();
+    TEST_ASSERT_TRUE(starter >= 0);
+    TEST_ASSERT_TRUE(relays().getState((uint8_t)starter));
+    exec().stop();
+}
+
 static void test_engine_start_block_input_rejects_bad_sources() {
     const CompiledStep engine = step(ActionId::ENGINE_START, 0, 0);
 
@@ -773,6 +818,7 @@ int main(int, char**) {
     RUN_TEST(test_engine_start_timed_success_cycle);
     RUN_TEST(test_engine_start_timed_failure_sets_start_failed);
     RUN_TEST(test_engine_start_rejects_bad_starter_configuration);
+    RUN_TEST(test_engine_start_without_block_input_ignores_active_input);
     RUN_TEST(test_engine_start_block_input_rejects_bad_sources);
     RUN_TEST(test_engine_start_input_condition_and_runtime_disable);
     RUN_TEST(test_engine_start_rpm_waits_for_condition);

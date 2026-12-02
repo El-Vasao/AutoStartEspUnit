@@ -20,11 +20,17 @@
 | Модуль | Что важно доказать | Статус |
 |---|---|---|
 | `ProgramExecutor` | стартер, порядок реле, аварийное завершение, preemption | расширено |
+| `ThermostatManager` / `TriggerManager` | фронт, seed, гистерезис, runtime enable | host suites |
+| `Config` load/save / PostedApply / Programs | factory rewrite, lenient vs hard parse, bad start_block, reset/delete/index | host suites |
+| `FlashCommitCoordinator` / `PostedBody` | deferred queue, busy reject, truncated body | host suites |
+| `SensorsController` VBAT | oversample→median5→EMA→deadband | host suite |
+| `TimeSyncManager` | epoch/RTC, fail→ErrorCode, backoff, probe localBrokenDown | host suite |
+| `ModeManager` | keepWeb на OTA из AP, SILENT stop web, OTA stop+suspend | host suite |
 | `MqttClient.Commands` | валидация команд, id-ring, ответы, вытеснение запуска | 100% строк |
 | `FsManager.Atomic/Health` | атомарная запись, `.bak`, восстановление конфига, GC | 98% / 100% строк |
 | `GsmController` FSM/URC | регистрация, GPRS, CALL/SMS, таймауты, сброс | URC 100%, GPRS 100%, update 100%, READY/ERROR 87%, NTP 86%, Core 87%, INIT 75%, Voice 85%, Bringup 58%, регистрация 85% |
 | `OTA` | хвост образа, слот boot, отказ записи | Core 95%, Stream 90% |
-| SSE/UI-контракты | форма событий и отсутствие регрессий UI | SseBuilders 87% |
+| SSE/UI-контракты | форма событий и отсутствие регрессий UI | SseBuilders 87% (SseIncremental — bench / next host) |
 
 Проценты — снимок, а не норматив. Важнее, чтобы были покрыты ветки, меняющие поведение машины, а не каждый defensive `return`.
 

@@ -16,7 +16,7 @@ constexpr size_t kChunk = PoolLimits::FS_SCRATCH_BYTES;
 
 } // namespace
 
-bool jsonStreamingParseWholeFile(File& file, JsonListener& listener) {
+bool jsonStreamingParseWholeFile(File& file, JsonListener& listener, bool* outSyntaxError) {
     JsonStreamingParser parser;
     parser.reset();
     parser.setListener(&listener);
@@ -34,11 +34,15 @@ bool jsonStreamingParseWholeFile(File& file, JsonListener& listener) {
         }
         if (parser.failed()) break;
     }
+    if (outSyntaxError) *outSyntaxError = parser.failed();
     return parser.done();
 }
 
-bool jsonStreamingParseProgmem(JsonListener& listener, const char* pgmPtr) {
-    if (!pgmPtr) return false;
+bool jsonStreamingParseProgmem(JsonListener& listener, const char* pgmPtr, bool* outSyntaxError) {
+    if (!pgmPtr) {
+        if (outSyntaxError) *outSyntaxError = false;
+        return false;
+    }
     JsonStreamingParser parser;
     parser.reset();
     parser.setListener(&listener);
@@ -52,5 +56,6 @@ bool jsonStreamingParseProgmem(JsonListener& listener, const char* pgmPtr) {
         }
         if (parser.failed()) break;
     }
+    if (outSyntaxError) *outSyntaxError = parser.failed();
     return parser.done();
 }

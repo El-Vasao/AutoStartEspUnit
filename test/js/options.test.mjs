@@ -56,6 +56,12 @@ test('input lists are filtered by type and start with "none"', () => {
   assert.deepEqual(values(opt('pulseInputIds')), ['', 'IN2']);
 });
 
+test('start block input can be explicitly disabled', () => {
+  const opts = load()('startBlockInputIds');
+  assert.deepEqual(values(opts), ['', 'IN1', 'IN3']);
+  assert.equal(opts[0].label, '— нет (не используется) —');
+});
+
 test('empty input name stays silk-only without double prefix', () => {
   const opts = load()('inputIds');
   assert.equal(opts[1].label, 'IN1');

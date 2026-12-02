@@ -113,6 +113,21 @@ inline void pinMode(uint8_t, uint8_t) {}
 inline void digitalWrite(uint8_t pin, uint8_t val) { test_gpio::level(pin) = val; }
 inline int digitalRead(uint8_t pin) { return test_gpio::level(pin); }
 
+namespace test_adc {
+inline uint16_t& raw() {
+    static uint16_t v = 0;
+    return v;
+}
+inline void set(uint16_t v) { raw() = v; }
+inline void reset() { raw() = 0; }
+} // namespace test_adc
+
+inline int analogRead(uint8_t) { return static_cast<int>(test_adc::raw()); }
+
+enum adc_attenuation_t : int { ADC_0db = 0, ADC_2_5db = 1, ADC_6db = 2, ADC_11db = 3 };
+inline void analogSetAttenuation(adc_attenuation_t) {}
+inline void analogReadResolution(int) {}
+
 #ifndef CHANGE
 #define CHANGE 3
 #endif

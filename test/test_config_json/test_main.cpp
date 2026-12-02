@@ -125,6 +125,23 @@ static void test_emit_parse_keeps_hidden_fields() {
     }
 }
 
+static void test_disabled_block_input_round_trip() {
+    BaseConfig cfg;
+    cfg.vehicle.start_block_input_id = 0; // «— нет —» в UI
+    MemPrint out;
+    config_internal::serializeBaseConfigToPrint(cfg, out);
+    TEST_ASSERT_NOT_NULL(strstr(out.s.c_str(), "\"start_block_input_id\":\"\""));
+
+    BaseConfig back;
+    TEST_ASSERT_TRUE(parseCfg(out.s, back, config_internal::ParseMode::Strict));
+    TEST_ASSERT_EQUAL_UINT8(0, back.vehicle.start_block_input_id);
+
+    BaseConfig explicitEmpty;
+    TEST_ASSERT_TRUE(parseCfg("{\"vehicle\":{\"start_block_input_id\":\"\"}}", explicitEmpty,
+                              config_internal::ParseMode::Strict));
+    TEST_ASSERT_EQUAL_UINT8(0, explicitEmpty.vehicle.start_block_input_id);
+}
+
 static void test_adc_calibrate_voltage_is_out_param_only() {
     BaseConfig cfg;
     bool hasCal = false;
@@ -645,6 +662,7 @@ static void test_serialize_nonfinite_float_as_zero() {
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_emit_parse_keeps_hidden_fields);
+    RUN_TEST(test_disabled_block_input_round_trip);
     RUN_TEST(test_adc_calibrate_voltage_is_out_param_only);
     RUN_TEST(test_unknown_keys_and_extra_arrays_trim);
     RUN_TEST(test_digital_active_state_defaults_and_pulse_type);

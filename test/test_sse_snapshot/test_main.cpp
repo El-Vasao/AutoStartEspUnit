@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "HostFakes.h"
+#include "common/Constants.h"
 #include "core/Core.h"
 #include "core/ErrorManager.h"
 #include "core/FlashCommitCoordinator.h"
@@ -12,9 +13,7 @@
 #include "web/internal/SseIncCommon.h"
 #include "web/internal/SseStatusPort.h"
 
-// В native-сборке нет Core.cpp с глобальным координатором; для SSE-контрактов
-// достаточно чистого экземпляра с дефолтным состоянием.
-FlashCommitCoordinator flashCommit;
+// Глобальный flashCommit — из FlashCommitCoordinator.cpp (native filter).
 
 namespace {
 
@@ -75,6 +74,10 @@ static void test_hardware_payload_matches_golden_json() {
 }
 
 static void test_queue_threshold_and_dedup() {
+    // web.md: hard = SSE_MAX_QUEUED_MESSAGES (21), soft gate для tick = hard−3.
+    // Отдельный STATUS_QUEUE_MAX / SSE_SOFT_QUEUE_MAX = 20 — для log/status backpressure.
+    TEST_ASSERT_EQUAL_UINT32(20, (uint32_t)WebSseLimits::SSE_SOFT_QUEUE_MAX);
+    TEST_ASSERT_EQUAL_UINT32(20, (uint32_t)WebSseLimits::STATUS_QUEUE_MAX);
     TEST_ASSERT_EQUAL_UINT32(18, (uint32_t)sse_inc_detail::sseSoftQueueThreshold(21));
     TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)sse_inc_detail::sseSoftQueueThreshold(4));
     TEST_ASSERT_TRUE(sse_inc_detail::sseDedupChanged(0, 1));

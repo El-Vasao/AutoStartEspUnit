@@ -15,7 +15,8 @@ class JsonListener;
  */
 
 /// Читает файл кусками, периодически отдавая управление (WDT).
-bool jsonStreamingParseWholeFile(File& file, JsonListener& listener);
+/// `outSyntaxError` — true, если парсер остановился из‑за синтаксиса (не из‑за обрыва EOF).
+bool jsonStreamingParseWholeFile(File& file, JsonListener& listener, bool* outSyntaxError = nullptr);
 
 /// Строка JSON во flash (PROGMEM), завершённая нулём.
-bool jsonStreamingParseProgmem(JsonListener& listener, const char* pgmPtr);
+bool jsonStreamingParseProgmem(JsonListener& listener, const char* pgmPtr, bool* outSyntaxError = nullptr);

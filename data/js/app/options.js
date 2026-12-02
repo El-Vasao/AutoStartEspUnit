@@ -66,6 +66,14 @@
       if (from === 'digitalInputIds') return inputIdsOfType(0);
       if (from === 'pulseInputIds') return inputIdsOfType(1);
 
+      // The start interlock may be intentionally absent (e.g. the vehicle already has
+      // a factory neutral/Park switch). Make that choice explicit in the dropdown.
+      if (from === 'startBlockInputIds') {
+        const out = inputIdsOfType(0);
+        out[0] = { value: '', label: '— нет (не используется) —' };
+        return out;
+      }
+
       // ENGINE_START input follows vehicle.start_method: rpm → pulse inputs, input → digital inputs.
       if (from === 'startInputIds') {
         const method = String(Alpine.store('settings')?.vehicle?.start_method || 'timed');

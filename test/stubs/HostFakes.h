@@ -4,6 +4,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "common/Constants.h"
 #include "program/CompiledStep.h"
 
 class ProgramExecutor;
@@ -65,11 +66,39 @@ struct SensorsTestProbe {
 struct TimeTestProbe {
     static inline struct tm local{};
     static inline bool brokenOk = true;
+    /// true → TimeSyncManager::localBrokenDown берёт `local` вместо settimeofday/gmtime_r.
+    static inline bool useProbe = false;
     static void reset() {
         local = tm{};
         brokenOk = true;
+        useProbe = false;
     }
 };
+
+struct WebServerModeProbe {
+    static inline int starts = 0;
+    static inline int stops = 0;
+    static inline CoreMode lastStartMode = CoreMode::BOOT;
+    static void reset() {
+        starts = 0;
+        stops = 0;
+        lastStartMode = CoreMode::BOOT;
+    }
+};
+
+struct DomainOtaProbe {
+    static inline int suspends = 0;
+    static inline int restores = 0;
+    static void reset() {
+        suspends = 0;
+        restores = 0;
+    }
+};
+
+// Wall-clock для native TimeSyncManager (settimeofday/gmtime_r на MinGW).
+void hostWallSetEpoch(time_t epoch);
+time_t hostWallGetEpoch();
+bool hostWallGmtime(time_t local, struct tm& out);
 
 struct CoreRuntimeTestProbe {
     static inline bool thermostat = false;

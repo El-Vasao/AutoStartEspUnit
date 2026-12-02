@@ -20,6 +20,9 @@
 #include "common/Constants.h"
 #include "io/RpmEstimator.h"
 #include "common/ErrorCodes.h"
+#ifdef UNIT_TEST
+#include "HostFakes.h"
+#endif
 
 #include <OneWire.h>
 #include <DallasTemperature.h>
@@ -480,6 +483,9 @@ void SensorsController::resetVoltageWindow() {
     // Slew не сбрасываем: после прокрутки напряжение уже «здесь», копим только окно доверия.
     // Принудить выборку на следующем update(), чтобы новое окно начало заполняться сразу.
     _lastVoltageRead = millis() - Timing::VOLTAGE_READ_INTERVAL_IDLE_MS;
+#ifdef UNIT_TEST
+    SensorsTestProbe::windowResets++;
+#endif
 }
 
 float SensorsController::calculateVoltage(uint16_t raw) const {
@@ -495,3 +501,23 @@ bool SensorsController::computeAdcVoltageCoeff(float measuredVolts, float& outCo
     outCoeff = measuredVolts / static_cast<float>(_lastAdcAvg);
     return true;
 }
+
+#ifdef UNIT_TEST
+void SensorsController::testBindRom(uint8_t index, const char* romStr) {
+    uint8_t addr[8];
+    if (index >= HardwareLimits::SENSORS || !parseSensorRomString(romStr, addr)) return;
+    memcpy(_foundAddresses[index], addr, 8);
+    if (_sensorCount <= index) _sensorCount = index + 1;
+}
+
+void SensorsController::testSetTemperature(uint8_t index, float celsius, bool valid) {
+    if (index >= HardwareLimits::SENSORS) return;
+    _sensorData[index].temperature = celsius;
+    _sensorData[index].valid = valid;
+    _sensorData[index].lastReadTime = millis();
+}
+
+void SensorsController::testSetAdcAvgForCalibrate(uint16_t rawAvg) {
+    _lastAdcAvg = rawAvg;
+}
+#endif

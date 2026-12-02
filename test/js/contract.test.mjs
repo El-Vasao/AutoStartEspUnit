@@ -28,6 +28,15 @@ test('factory DEFAULT_CONFIG_JSON passes settings.schema.json', () => {
   assert.ok(ok, 'schema errors: ' + JSON.stringify(plain(validate.errors), null, 2));
 });
 
+test('settings schema accepts a disabled start interlock input', () => {
+  const ajv = createAjv();
+  const validate = ajv.compile(readDataJson('validation/settings.schema.json'));
+  const cfg = defaultConfigJson();
+  cfg.vehicle.start_block_input_id = '';
+  const ok = validate(cfg);
+  assert.ok(ok, 'schema errors: ' + JSON.stringify(plain(validate.errors), null, 2));
+});
+
 test('factory DEFAULT_CONFIG_JSON is impersonalized product profile', () => {
   const cfg = defaultConfigJson();
   assert.equal(cfg.gsm.owner_phone, '');

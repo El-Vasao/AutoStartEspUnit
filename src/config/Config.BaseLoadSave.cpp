@@ -122,6 +122,8 @@ ConfigLoadOutcome Config::loadWithOutcome() {
         }
         return ConfigLoadOutcome::Failed;
     }
+    // Factory rewrite удался: причина отказа загрузки больше не актуальна для runtime.
+    lastLoadError_ = ErrorCode::NONE;
     logger.log(LogModule::Config, "defaults written and loaded to RAM, CRC=%04X; reboot for clean start\n", configCRC);
     return ConfigLoadOutcome::OkAfterFactoryDefaultsWrittenRebootRecommended;
 }

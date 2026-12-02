@@ -9,6 +9,9 @@
 
 #include <memory>
 #include <string>
+#include <vector>
+
+enum SeekMode : uint8_t { SeekSet = 0, SeekCur = 1, SeekEnd = 2 };
 
 namespace ram_fs_fault {
 inline bool shortWrite{false};
@@ -26,6 +29,10 @@ public:
         pos_ = 0;
         open_ = true;
         writable_ = false;
+        isDir_ = false;
+        dirChildren_.reset();
+        dirIndex_ = 0;
+        name_.clear();
     }
 
     // Буфер уже лежит в карте тома (открытие LittleFS).
@@ -35,6 +42,23 @@ public:
         f.pos_ = 0;
         f.open_ = static_cast<bool>(data);
         f.writable_ = writable && f.open_;
+        f.isDir_ = false;
+        return f;
+    }
+
+    struct DirChild {
+        std::string path;
+        std::shared_ptr<std::string> data;
+        bool isDir{false};
+    };
+
+    static File adoptDir(const char* path, std::vector<DirChild> children) {
+        File f;
+        f.open_ = true;
+        f.isDir_ = true;
+        f.name_ = path ? path : "";
+        f.dirChildren_ = std::make_shared<std::vector<DirChild>>(std::move(children));
+        f.dirIndex_ = 0;
         return f;
     }
 
@@ -86,6 +110,33 @@ public:
     size_t size() const { return data_ ? data_->size() : 0; }
     void close() { open_ = false; }
 
+    bool seek(uint32_t pos, SeekMode mode = SeekSet) {
+        if (!open_ || !data_) return false;
+        size_t target = pos;
+        if (mode == SeekCur) target = pos_ + pos;
+        else if (mode == SeekEnd) target = data_->size() + pos;
+        if (target > data_->size()) return false;
+        pos_ = target;
+        return true;
+    }
+
+    bool isDirectory() const { return isDir_; }
+    const char* name() const { return name_.c_str(); }
+
+    File openNextFile() {
+        if (!open_ || !isDir_ || !dirChildren_) return File();
+        if (dirIndex_ >= dirChildren_->size()) return File();
+        const DirChild& c = (*dirChildren_)[dirIndex_++];
+        File child;
+        child.open_ = true;
+        child.name_ = c.path;
+        child.isDir_ = c.isDir;
+        child.data_ = c.data;
+        child.pos_ = 0;
+        child.writable_ = false;
+        return child;
+    }
+
     explicit operator bool() const { return open_; }
 
 private:
@@ -93,6 +144,10 @@ private:
     size_t pos_{0};
     bool open_{false};
     bool writable_{false};
+    bool isDir_{false};
+    std::shared_ptr<std::vector<DirChild>> dirChildren_;
+    size_t dirIndex_{0};
+    std::string name_;
 };
 
 // База для LittleFS: FsManager::webFs() возвращает FS&.

@@ -104,6 +104,10 @@ public:
         _voltageData.valid = valid;
     }
     void testSetWindowFull(bool full) { _adcFillCount = full ? Adc::SAMPLES : 0; }
+    /// Привязать ROM в слот найденных датчиков (хост без OneWire).
+    void testBindRom(uint8_t index, const char* romStr);
+    void testSetTemperature(uint8_t index, float celsius, bool valid);
+    void testSetAdcAvgForCalibrate(uint16_t rawAvg);
 #endif
 
     /// Вывести `adc_voltage_coeff` из показания мультиметра. Берёт только закрытое сырое значение;

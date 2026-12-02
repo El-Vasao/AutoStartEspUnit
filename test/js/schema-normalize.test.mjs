@@ -22,7 +22,7 @@ test('inferValueTypeFromField for selects', () => {
   assert.equal(n.inferValueTypeFromField({ type: 'select', options: [{ value: 1 }, { value: 2 }] }), 'int');
   assert.equal(n.inferValueTypeFromField({ type: 'select', options: [{ value: 'a' }] }), 'string');
   assert.equal(n.inferValueTypeFromField({ type: 'select', options: [{ value: true }] }), 'bool');
-  for (const src of ['relays', 'programRelays', 'inputs', 'inputIds', 'digitalInputIds', 'pulseInputIds', 'startInputIds', 'sensors', 'sensorIds', 'programs']) {
+  for (const src of ['relays', 'programRelays', 'inputs', 'inputIds', 'digitalInputIds', 'pulseInputIds', 'startInputIds', 'startBlockInputIds', 'sensors', 'sensorIds', 'programs']) {
     assert.equal(n.inferValueTypeFromField({ type: 'select', optionsFrom: src }), 'int', src);
   }
   assert.equal(n.inferValueTypeFromField({ type: 'select', optionsFrom: 'sensorRoms' }), 'string');
