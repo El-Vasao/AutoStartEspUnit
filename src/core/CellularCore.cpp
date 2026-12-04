@@ -66,12 +66,14 @@ void CellularCore::init(GsmController& gsm, MqttClient& mqtt, WebServer& web, Ti
 bool CellularCore::drainMqttDisconnect_() {
     if (!_gsm || !_mqtt) return true;
     _mqtt->setReconnectEnabled(false);
+    const uint32_t now = millis();
+    if (_mqttDrainSinceMs == 0) _mqttDrainSinceMs = now;
     // Graceful tear-down только пока сессия Connected или кадры слива ещё в очереди.
     // После FSM→Idle остаётся CIPCLOSE: ждать tcpBusBusy, не звать disconnect() снова.
     if (_mqtt->isSessionConnected() || _mqtt->needsDisconnectDrain()) {
         _mqtt->disconnect();
     }
-    const uint32_t t0 = millis();
+    const uint32_t t0 = now;
     for (uint8_t i = 0; i < Cellular::MQTT_DRAIN_MAX_TICKS; ++i) {
         _gsm->update();
         _mqtt->loop();
@@ -80,10 +82,23 @@ bool CellularCore::drainMqttDisconnect_() {
             _mqttStableNoted = false;
             _lastLoggedFailStreak = 0;
             _loggedMqttFlush = false;
+            _mqttDrainSinceMs = 0;
             return true;
         }
         if ((uint32_t)(millis() - t0) >= Cellular::MQTT_DRAIN_MAX_MS) break;
         yield();
+    }
+    // Orphan CIPSEND / tx-lock: не крутить drain вечно.
+    if ((int32_t)(millis() - _mqttDrainSinceMs) >= (int32_t)Cellular::MQTT_DRAIN_ABORT_MS) {
+        logger.log(LogModule::CellularCore, "MQTT drain abort after %u ms\n",
+                   (unsigned)Cellular::MQTT_DRAIN_ABORT_MS);
+        _mqtt->abortSessionHard("drain_wd");
+        _mqttStarted = false;
+        _mqttStableNoted = false;
+        _lastLoggedFailStreak = 0;
+        _loggedMqttFlush = false;
+        _mqttDrainSinceMs = 0;
+        return true;
     }
     // Не закончено — продолжать слив на следующем service(); голос и AT времени пока не запускать.
     return false;

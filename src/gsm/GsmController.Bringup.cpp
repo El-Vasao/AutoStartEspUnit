@@ -76,6 +76,11 @@ void GsmController::begin() {
     gsmOpenUart(Gsm::UART_BAUD);
     waitCooperative(Gsm::UART_SETTLE_MS);
     flushInput();
+    // Выход из возможного text-mode SMS + сброс липких TCP-флагов после recovery.
+    abortSmsTextModeEsc_();
+    if (fromErrorRecovery) {
+        _stack.tcp.reset();
+    }
 
     if (!fromErrorRecovery) {
         _waitFirstUntilMs = now + Gsm::POST_BOOT_QUIET_MS;

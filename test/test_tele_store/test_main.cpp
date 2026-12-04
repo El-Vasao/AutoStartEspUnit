@@ -6,6 +6,8 @@
 #include "fs/FsManager.h"
 #include "mqtt/TeleStore.h"
 
+#include "LittleFS.h" // ram_fs::reset for isolated /tele between cases
+
 namespace {
 
 class BufPrint : public Print {
@@ -33,6 +35,7 @@ private:
 } // namespace
 
 void setUp() {
+    ram_fs::reset();
     fileSystem.begin();
 }
 
@@ -132,6 +135,20 @@ static void test_spill_requires_anchor() {
     TEST_ASSERT_TRUE(store.flashSegmentCount() >= 1 || store.ramUsed() == 0);
 }
 
+static void test_discard_through_stale_after_is_noop() {
+    // Phone cursor far behind the ring must not rewrite/drop newer samples.
+    TeleStore store;
+    store.begin();
+    store.setAnchor(1'700'000'000u, 0);
+    TEST_ASSERT_TRUE(store.ingest(TeleKindId::Voltage, 12.5f, 5000u, true));
+    TEST_ASSERT_TRUE(store.ingest(TeleKindId::Voltage, 12.7f, 7000u, true));
+    TEST_ASSERT_EQUAL_UINT16(2, store.ramUsed());
+
+    TEST_ASSERT_EQUAL_UINT32(0, store.discardThrough(1'700'000'000 - 2300, 1));
+    TEST_ASSERT_EQUAL_UINT16(2, store.ramUsed());
+    TEST_ASSERT_TRUE(store.hasPendingAfter(1'700'000'000 - 2300));
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_anchor_epoch_math);
@@ -141,5 +158,6 @@ int main(int, char**) {
     RUN_TEST(test_pack_json_uses_epoch);
     RUN_TEST(test_encode_after_filters);
     RUN_TEST(test_spill_requires_anchor);
+    RUN_TEST(test_discard_through_stale_after_is_noop);
     return UNITY_END();
 }

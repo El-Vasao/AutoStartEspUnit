@@ -52,6 +52,8 @@ private:
     bool _loggedBootNtpWait{false};
     /// Один лог на эпоху слива MQTT (voice/SMS или time-sync), без спама каждый service().
     bool _loggedMqttFlush{false};
+    /// Wall-clock начала текущего drain (0 = не идёт).
+    uint32_t _mqttDrainSinceMs{0};
     /// Защёлка после MQTT Connected при failStreak==0 → gsm.clearReattachBackoff().
     bool _mqttStableNoted{false};
 };

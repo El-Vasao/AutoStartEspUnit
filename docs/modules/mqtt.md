@@ -122,7 +122,7 @@ Retained JSON:
 - Ingest в RAM (`Telemetry::RAM_CAP` ping-pong) → spill на LittleFS (`/tele/s*`) по правилам wear; без sync — только RAM FIFO.
 - Пороги записи в кольцо: `Telemetry::VOLTAGE_EPS_V`, `Telemetry::TEMP_EPS_C`, coalesce `Telemetry::COALESCE_MS`; `engine` — на изменение. Реле и входы **только** в `/state`, в кольцо не пишутся.
 - Pack на `/telemetry`: `{dropped?,samples:[{t:epoch,v|eng|t1|t2|t3}]}`, QoS1, **no retain**. Только после `cmd=telemetry` (+ опционально `"after":epoch`).
-- На команде: `discardThrough(after)` — отрез кольца по `after`, не по PUBACK. PUBACK лишь снимает in-flight pack; повтор pull шлёт следующий pack.
+- На команде: watermark `after` + дозированный `discardThrough` (≤1 flash-сегмент на вызов, хвост в `tickPersist`). PUBACK двигает watermark и тоже reclaim’ит по 1 сегменту — без длинной блокировки LittleFS, иначе SIM800 RX умирает (`rx_incomplete`). Encode и так фильтрует `t > after`.
 - Retained last-known gauge **нет**; графики только из кольца.
 
 ### `/faults`

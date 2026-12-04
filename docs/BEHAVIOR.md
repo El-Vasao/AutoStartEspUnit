@@ -216,7 +216,7 @@ Live ON (`POST /runtime`, MQTT `set`, шаги `THERMOSTAT_ON` / `BATTERY_SAVER_
 
 Рождение: retained `/meta` (proto 2, `prgList`/`hwMap`/`trigMap`) → полный retained `/state` → `online=true`. Неудачный meta/state рождение не останавливает. `/state` — панель (реле/входы/напряжение/двигатель/температуры/программа/runtime); ошибки — `/faults` без `msg`. State и meta — QoS 0. QoS 1 — LWT, subscribe, `/reply`, packs `/faults` и `/telemetry` (один in-flight на всех).
 
-Очередь передачи глубиной 3. Новый полный state заменяет неотправленный full/delta. Pack/fat-reply ничего не заменяют. Поле `seq` в ответе опускается, пока из очереди ещё ничего не уходило. Кольцо telemetry offline: ping-pong RAM + epoch spill на LittleFS при якоре времени; без sync — только RAM; отрез по `after` на команде, не по PUBACK.
+Очередь передачи глубиной 3. Новый полный state заменяет неотправленный full/delta. Pack/fat-reply ничего не заменяют. Поле `seq` в ответе опускается, пока из очереди ещё ничего не уходило. Кольцо telemetry offline: ping-pong RAM + epoch spill на LittleFS при якоре времени; без sync — только RAM; watermark `after` на команде, flash-reclaim дозированно (1 сегмент/тик), чтобы не глушить SIM800 RX.
 
 `mqtt.loop()` на READY не вызывается после слива эпохи голоса или SMS и на время тяжёлой синхронизации часов. Первый `CIPSTART` ждёт, пока синхронизация времени после загрузки устоится. Лёгкая проба часов может идти рядом с живым сокетом, но новый `CIPSTART` и `CIPSEND` при этом не стартуют.
 

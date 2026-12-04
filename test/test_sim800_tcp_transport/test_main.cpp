@@ -507,14 +507,17 @@ static void test_connect_and_send_watchdogs() {
     TEST_ASSERT_TRUE(test_log::contains("send watchdog"));
 }
 
-static void test_stop_with_full_queue_keeps_close_flag() {
+static void test_stop_with_full_queue_retries_close() {
     resetAll();
     g_tcp.testSetConnected(true);
     fillNormal(Gsm::AT_QSIZE);
     g_tcp.stop("full");
-    TEST_ASSERT_TRUE(g_tcp.isTcpEpochBusy()); // CIPCLOSE не влез в очередь, но флаг закрытия держится
-    g_tcp.stop("again");
+    // CIPCLOSE не влез — _closeNeeded держит эпоху; _closeQueued только после успешной постановки.
     TEST_ASSERT_TRUE(g_tcp.isTcpEpochBusy());
+    TEST_ASSERT_TRUE(test_log::contains("CIPCLOSE not queued"));
+    g_at.reset(); // освободить слоты (в проде — drain OK)
+    pump();
+    TEST_ASSERT_TRUE(g_tcp.isTcpEpochBusy()); // повторная постановка → _closeQueued
 }
 
 static void test_stack_recovery_threshold_and_cooldown() {
@@ -861,7 +864,7 @@ int main(int, char**) {
     RUN_TEST(test_cipsend_timeout_and_error_recover);
     RUN_TEST(test_send_queue_full_keeps_buffer);
     RUN_TEST(test_connect_and_send_watchdogs);
-    RUN_TEST(test_stop_with_full_queue_keeps_close_flag);
+    RUN_TEST(test_stop_with_full_queue_retries_close);
     RUN_TEST(test_stack_recovery_threshold_and_cooldown);
     RUN_TEST(test_stack_recovery_when_high_queue_full);
     RUN_TEST(test_on_line_connection_and_send_urcs);

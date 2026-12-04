@@ -102,6 +102,12 @@ void GsmController::update() {
 
     drainAtResult_();
 
+    // modem_reboot из INIT/GPRS/ERROR (READY обрабатывает сам handleReady).
+    if (_userRebootRequested && _state != GsmState::READY && _state != GsmState::IDLE) {
+        serviceForcedModemReboot_();
+        return;
+    }
+
     switch (_state) {
     case GsmState::IDLE:
         handleIdle();

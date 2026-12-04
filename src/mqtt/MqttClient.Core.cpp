@@ -814,7 +814,8 @@ void MqttClient::onQos1Complete_(uint16_t packetId, bool acked) {
             // Advance pull watermark so the next pack does not resend the same samples.
             if (maxEp > _telemetryPullAfter) {
                 _telemetryPullAfter = maxEp;
-                (void)_tele.discardThrough(maxEp);
+                // Budgeted cut: encode already filters by after; reclaim must not block the modem.
+                (void)_tele.discardThrough(maxEp, 1);
             }
             if (!_tele.hasPendingAfter(_telemetryPullAfter)) {
                 _telemetryPullPending = false;

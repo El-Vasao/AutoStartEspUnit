@@ -17,12 +17,20 @@ void GsmController::handleReady() {
     if (_userRebootRequested) {
         // Управляемая перезагрузка из UI/MQTT: сначала стоп TCP (иначе CIPSEND online=false
         // после CFUN залипает и INIT/MQTT не поднимаются), затем SAPBR↓, CFUN=1,1.
+        const uint32_t now = millis();
         if (_rebootStep == 0) {
             _mqttHardDropPending = true;
+            if (_rebootBusWaitSinceMs == 0) _rebootBusWaitSinceMs = now;
             if (_stack.tcp.isConnected() || _stack.tcp.isConnecting() || _stack.tcp.isBusBusy()) {
                 _stack.tcp.stop("modem_reboot");
-                return;
+                if ((int32_t)(now - _rebootBusWaitSinceMs) < (int32_t)Gsm::BUS_WAIT_TIMEOUT_MS) {
+                    return;
+                }
+                logger.log(LogModule::GsmController, "modem_reboot READY bus timeout — reset\n");
+                _stack.tcp.reset();
+                _stack.at.reset();
             }
+            _rebootBusWaitSinceMs = 0;
             _rebootStep = 1;
             logger.log(LogModule::GsmController, "user requested modem reboot\n");
             if (!sendAt("AT+SAPBR=0,1", "SAPBR", AwaitKind::OK, Gsm::SAPBR_DEACT_TIMEOUT_MS)) {
@@ -33,11 +41,10 @@ void GsmController::handleReady() {
         if (_rebootStep == 1) {
             if (_awaitOk || _awaitError || awaitTimedOut(millis())) {
                 resetAwait();
-                (void)sendAt("AT+CFUN=1,1", "CFUN", AwaitKind::OK, Gsm::CFUN_ACCEPT_TIMEOUT_MS);
-                gsmNoteModemSoftReboot(true);
-                _postLockQuietUntilMs = millis() + Gsm::POST_CFUN_QUIET_MS;
+                forceModemCfunReset_("modem_reboot_ready");
                 _userRebootRequested = false;
                 _rebootStep = 0;
+                _rebootBusWaitSinceMs = 0;
                 // После перезагрузки снова начать подъём.
                 changeState(GsmState::INIT);
                 return;
@@ -125,6 +132,12 @@ void GsmController::handleReady() {
 void GsmController::handleError() {
     const uint32_t now = millis();
 
+    // UI / SoftAP / debug MQTT reboot — не ждать конца L1–L4.
+    if (_userRebootRequested) {
+        serviceForcedModemReboot_();
+        return;
+    }
+
     // Пауза: ничего не делать до разрешённого времени.
     if (_cooldownUntilMs != 0 && (int32_t)(now - _cooldownUntilMs) < 0) {
         return;
@@ -134,6 +147,7 @@ void GsmController::handleError() {
     if (_restartPending) {
         _restartPending = false;
         _errorRecoveryCmdPending = false;
+        _errorRecoveryBusSinceMs = 0;
         begin();
         return;
     }
@@ -178,23 +192,38 @@ void GsmController::handleError() {
     if (_recoveryLevel == 2) {
         if (!_errorRecoveryCmdPending) {
             logger.log(LogModule::GsmController, "recovery (level 2): CIPSHUT\n");
+            abortSmsTextModeEsc_();
             _stack.tcp.stop("recover");
             if (!_stack.at.enqueueHigh(
                     { "AT+CIPSHUT", Sim800Tcp::CIPSHUT_TIMEOUT_MS, atExpectMask(AtSession::Expect::Ok), nullptr, "CIPSHUT" })) {
                 return; // повтор постановки в очередь на следующем тике
             }
             _errorRecoveryCmdPending = true;
+            _errorRecoveryBusSinceMs = now;
             ev(22);
             return;
         }
         if (_stack.tcp.isBusBusy() || _stack.at.isBusy() || _stack.at.hasResult()) {
+            if (_errorRecoveryBusSinceMs != 0 &&
+                (int32_t)(now - _errorRecoveryBusSinceMs) >= (int32_t)Gsm::BUS_WAIT_TIMEOUT_MS) {
+                logger.log(LogModule::GsmController, "recovery L2 bus timeout — reset, escalate to CFUN\n");
+                _stack.tcp.reset();
+                _stack.at.reset();
+                _errorRecoveryCmdPending = false;
+                _errorRecoveryBusSinceMs = 0;
+                _recoveryLevel = 4;
+                // fall through to L4 below
+            } else {
+                return;
+            }
+        } else {
+            _errorRecoveryCmdPending = false;
+            _errorRecoveryBusSinceMs = 0;
+            _cooldownUntilMs = now + Gsm::ERROR_RECOVERY_COOLDOWN_MS;
+            _recoveryLevel = 3;
+            _restartPending = true;
             return;
         }
-        _errorRecoveryCmdPending = false;
-        _cooldownUntilMs = now + Gsm::ERROR_RECOVERY_COOLDOWN_MS;
-        _recoveryLevel = 3;
-        _restartPending = true;
-        return;
     }
 
     // L3: сброс bearer (закрытие SAPBR), ждать результат, затем запланировать перезапуск.
@@ -224,14 +253,16 @@ void GsmController::handleError() {
     // L4: сброс CFUN, затем перезапуск — считается одним полным циклом восстановления.
     logger.log(LogModule::GsmController, "recovery (level 4): CFUN reset (cycle %u/%u)\n",
                (unsigned)(_errorRecoveryCycles + 1), (unsigned)Gsm::ERROR_RECOVERY_MAX_CYCLES);
-    if (!_stack.at.enqueueHigh(
-            { "AT+CFUN=1,1", Gsm::CFUN_ACCEPT_TIMEOUT_MS, atExpectMask(AtSession::Expect::Ok), nullptr, "CFUN" })) {
+    const bool hadHardDrop = _mqttHardDropPending;
+    forceModemCfunReset_("recovery_L4");
+    // enqueue не удался — soft-reboot не отмечен (если не был раньше) → повторить L4.
+    if (!hadHardDrop && !_mqttHardDropPending) {
         return;
     }
-    gsmNoteModemSoftReboot(true);
     if (_errorRecoveryCycles < 255) _errorRecoveryCycles++;
     _cooldownUntilMs = now + Gsm::POST_CFUN_QUIET_MS;
     _recoveryLevel = 1;
     _restartPending = true;
+    _errorRecoveryBusSinceMs = 0;
     ev(24);
 }

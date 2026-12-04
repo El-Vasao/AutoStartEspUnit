@@ -535,6 +535,10 @@ namespace NetTiming {
     constexpr uint32_t MQTT_EDGE_STATUS_GAP_MS = 500;
     /// Настенный таймер TCP-connect MqttFsmClient (поверх Sim800Tcp CONNECT_TIMEOUT_MS).
     constexpr uint32_t MQTT_TCP_CONNECT_TIMEOUT_MS = 45000;
+    /// Graceful disconnect застрял на send-busy / TX — abortLocal.
+    constexpr uint32_t MQTT_DISCONNECT_DRAIN_WATCHDOG_MS = 20000;
+    /// Idle + shouldBlockConnect слишком долго — abortLocal (снимает orphan tx lock через stop).
+    constexpr uint32_t MQTT_BLOCK_CONNECT_WATCHDOG_MS = 30000;
 
     /// Размер сборки одного кадра MQTT/TCP (слот TX MqttFsm + кольца RX/TX Sim800Tcp).
     constexpr uint16_t MQTT_FRAME_MAX = 3072;
@@ -708,6 +712,8 @@ namespace Gsm {
     constexpr uint32_t ERROR_RECOVERY_EXHAUSTED_MS = 300000UL; // 5 мин
     /// Короткая пауза между шагами AT восстановления ERROR (CIPSHUT / деактивация SAPBR).
     constexpr uint32_t ERROR_RECOVERY_COOLDOWN_MS = 2000UL;
+    /// Сколько ждать свободную AT/TCP шину на L2 / leaveReady / modem_reboot, прежде чем reset+CFUN.
+    constexpr uint32_t BUS_WAIT_TIMEOUT_MS = 15000UL;
     /// Таймаут принятия деактивации AT+SAPBR=0,1.
     constexpr uint32_t SAPBR_DEACT_TIMEOUT_MS = 8000UL;
     /// Таймаут принятия AnyLine для AT+CFUN=1,1 во время восстановления.
@@ -823,6 +829,8 @@ namespace Cellular {
     /// Бюджет цикла слива отключения MQTT (итерации gsm.update + mqtt.loop).
     constexpr uint8_t MQTT_DRAIN_MAX_TICKS = 50;
     constexpr uint32_t MQTT_DRAIN_MAX_MS = 200;
+    /// Сколько wall-time ждать graceful drain, прежде чем abortSessionHard.
+    constexpr uint32_t MQTT_DRAIN_ABORT_MS = 20000UL;
     /// Период журнала прогресса «осталось до settle» во время тишины после старта.
     constexpr uint32_t SETTLE_LOG_INTERVAL_MS = 5000UL;
     /// Подряд неудач соединения MQTT, после которых запрашивается повторный подъём bearer GSM.

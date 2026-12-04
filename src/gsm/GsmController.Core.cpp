@@ -297,17 +297,71 @@ void GsmController::pollModemRx() {
     _stack.tcp.tick(millis());
 }
 
+void GsmController::abortSmsTextModeEsc_() {
+    // Если модем застрял в AT+CMGS text mode, обычный AT уходит в тело SMS.
+    _stack.uart.writeByte(0x1B);
+}
+
+void GsmController::forceModemCfunReset_(const char* why) {
+    abortSmsTextModeEsc_();
+    logger.log(LogModule::GsmController, "CFUN reset (%s)\n", why ? why : "?");
+    if (!_stack.at.enqueueHigh(
+            { "AT+CFUN=1,1", Gsm::CFUN_ACCEPT_TIMEOUT_MS, atExpectMask(AtSession::Expect::Ok), nullptr, "CFUN" })) {
+        // Повторят на следующем тике (L4 / forced reboot).
+        return;
+    }
+    gsmNoteModemSoftReboot(true);
+    _postLockQuietUntilMs = millis() + Gsm::POST_CFUN_QUIET_MS;
+}
+
+void GsmController::serviceForcedModemReboot_() {
+    if (!_userRebootRequested) return;
+    const uint32_t now = millis();
+    _mqttHardDropPending = true;
+    if (_rebootBusWaitSinceMs == 0) _rebootBusWaitSinceMs = now;
+
+    if (_stack.tcp.isConnected() || _stack.tcp.isConnecting() || _stack.tcp.isBusBusy()) {
+        _stack.tcp.stop("modem_reboot");
+    }
+    if (_stack.tcp.isBusBusy() || _stack.at.isBusy() || _stack.at.hasResult()) {
+        if ((int32_t)(now - _rebootBusWaitSinceMs) < (int32_t)Gsm::BUS_WAIT_TIMEOUT_MS) {
+            return;
+        }
+        logger.log(LogModule::GsmController, "modem_reboot bus timeout — reset TCP/AT\n");
+        _stack.tcp.reset();
+        _stack.at.reset();
+    }
+
+    forceModemCfunReset_("modem_reboot");
+    _userRebootRequested = false;
+    _rebootStep = 0;
+    _rebootBusWaitSinceMs = 0;
+    _errorRecoveryCmdPending = false;
+    _errorRecoveryBusSinceMs = 0;
+    _restartPending = false;
+    changeState(GsmState::INIT);
+}
+
 void GsmController::leaveReadyForReattach_(const char* why) {
+    const uint32_t now = millis();
+    if (_reattachBusWaitSinceMs == 0) _reattachBusWaitSinceMs = now;
+
     // Сначала остановить TCP, чтобы CIPCLOSE завершился до SAPBR на общей шине AT.
     if (_stack.tcp.isConnected() || _stack.tcp.isConnecting() || _stack.tcp.isBusBusy()) {
         _stack.tcp.stop(why ? why : "reattach");
     }
     if (_stack.tcp.isBusBusy() || _stack.at.isBusy() || _stack.at.hasResult()) {
-        // Запрос остаётся висеть; handleReady повторит, когда шина свободна.
-        _reattachRequested = true;
-        return;
+        if ((int32_t)(now - _reattachBusWaitSinceMs) < (int32_t)Gsm::BUS_WAIT_TIMEOUT_MS) {
+            // Запрос остаётся висеть; handleReady повторит, когда шина свободна.
+            _reattachRequested = true;
+            return;
+        }
+        logger.log(LogModule::GsmController, "reattach bus timeout — reset TCP/AT (%s)\n", why ? why : "?");
+        _stack.tcp.reset();
+        _stack.at.reset();
     }
-    const uint32_t now = millis();
+    _reattachBusWaitSinceMs = 0;
+
     if (_reattachBackoffStep < Gsm::REATTACH_BACKOFF_MAX_STEP) _reattachBackoffStep++;
     uint32_t delayMs = Gsm::REATTACH_BACKOFF_BASE_MS << (_reattachBackoffStep - 1);
     if (delayMs > Gsm::REATTACH_BACKOFF_MAX_MS) delayMs = Gsm::REATTACH_BACKOFF_MAX_MS;

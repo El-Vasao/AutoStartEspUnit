@@ -30,7 +30,7 @@ public:
     /// Только эпоха TCP/CIP (CIPSTART/CIPSEND/CIPCLOSE/CIPSHUT) — без посторонних AT (CSQ/COPS/CNTP).
     bool isTcpEpochBusy() const {
         return _connecting || _sendInProgress || _txLen != 0 || _modemTxLocked || _closeQueued ||
-               _recoverQueued;
+               _recoverQueued || _closeNeeded;
     }
     /// Эпоха занята или любая команда AtSession в полёте (сериализация reattach/drain).
     bool isBusBusy() const { return isTcpEpochBusy() || _at.isBusy(); }
@@ -93,6 +93,8 @@ private:
     /// Однократный CIPSHUT перед первым CIPSTART после сброса (прогретый модем / оставшийся сокет).
     bool _didInitialCipShut{false};
     bool _closeQueued{false};
+    /// stop() не смог поставить CIPCLOSE — повторять в tick.
+    bool _closeNeeded{false};
     bool _recoverQueued{false};
     bool _needsBearerReattach{false};
     uint8_t _stackRecoverCount{0};
@@ -153,6 +155,7 @@ private:
     void clearTx_();
     void endSendEpoch_();
     void forceStackRecover_(const char* reason);
+    bool tryEnqueueCipClose_();
     void noteConnectOk_();
     void clearIpConfigFlags_();
 };

@@ -4,10 +4,11 @@
 #include <math.h>
 
 #include "common/Crc16.h"
+#include "common/EspHal.h"
 #include "common/Logger.h"
 #include "fs/FsManager.h"
 #if !defined(UNIT_TEST)
-#include <Preferences.h>
+    #include <Preferences.h>
 #endif
 
 namespace {
@@ -47,6 +48,7 @@ void TeleStore::begin() {
     _spillFail = 0;
     _lastSpillMs = 0;
     _dirty = false;
+    _reclaimThrough = 0;
     memset(_haveLast, 0, sizeof(_haveLast));
     _packInFlight = false;
     _pack = PackCursor{};
@@ -456,9 +458,18 @@ bool TeleStore::spillActiveBank_(uint32_t nowMs) {
 }
 
 void TeleStore::tickPersist(uint32_t nowMs, bool rebootSpill) {
+    if (!_packInFlight && _reclaimThrough > 0) {
+        // One flash segment per tick — keeps SIM800 RX drained during large pulls.
+        bool more = false;
+        (void)discardRamThrough_(_reclaimThrough);
+        (void)discardFlashThrough_(_reclaimThrough, 1, &more);
+        if (!more) _reclaimThrough = 0;
+        espHalFeedWdt();
+    }
+
     if (_packInFlight) return;
     const uint16_t activeLen = _bankLen[_activeBank];
-    if (activeLen == 0 && !rebootSpill) return;
+    if (activeLen == 0 && !rebootSpill && _reclaimThrough == 0) return;
 
     const bool full = activeLen >= Tele::RAM_CAP;
     const bool partialDue =
@@ -471,6 +482,11 @@ void TeleStore::tickPersist(uint32_t nowMs, bool rebootSpill) {
         if (activeLen == 0) return;
         (void)spillActiveBank_(nowMs);
     }
+}
+
+void TeleStore::requestReclaimThrough(int32_t afterEpoch) {
+    if (afterEpoch <= 0) return;
+    if (afterEpoch > _reclaimThrough) _reclaimThrough = afterEpoch;
 }
 
 void TeleStore::trimOldestSegments(uint8_t keepMax) {
@@ -502,47 +518,81 @@ uint32_t TeleStore::discardRamThrough_(int32_t afterEpoch) {
     return removed;
 }
 
-uint32_t TeleStore::discardFlashThrough_(int32_t afterEpoch) {
-    if (afterEpoch == 0) return 0;
+uint32_t TeleStore::discardFlashThrough_(int32_t afterEpoch, uint8_t maxSegments, bool* moreOut) {
+    if (moreOut) *moreOut = false;
+    if (afterEpoch == 0 || maxSegments == 0) return 0;
 
     uint32_t removed = 0;
-    for (uint8_t pass = 0; pass < Tele::FLASH_SEGMENTS_MAX && _segCount > 0; pass++) {
+    uint8_t processed = 0;
+    while (_segCount > 0 && processed < maxSegments) {
+        espHalFeedWdt();
         const uint8_t idx = _segHead;
         if (!_segs[idx].used) break;
 
         uint16_t n = 0;
         if (!loadSegmentEvents_(idx, s_evScratch, Tele::RAM_CAP, &n)) {
             deleteSegment_(idx);
+            processed++;
             continue;
         }
 
         uint16_t keepN = 0;
+        uint16_t cutN = 0;
         for (uint16_t i = 0; i < n; i++) {
             if (s_evScratch[i].epoch > 0 && s_evScratch[i].epoch <= afterEpoch) {
-                removed++;
+                cutN++;
             } else if (s_evScratch[i].epoch > afterEpoch) {
                 if (keepN != i) s_evScratch[keepN] = s_evScratch[i];
                 keepN++;
             }
+            // epoch==0 (unanchored) — drop on reclaim
         }
 
-        char path[24];
-        strlcpy(path, _segs[idx].path, sizeof(path));
+        // Head is oldest and fully newer than after ⇒ rest of ring is newer. Stop.
+        if (cutN == 0 && keepN == n) {
+            break;
+        }
+
+        removed += cutN;
         deleteSegment_(idx);
         if (keepN > 0) {
             if (!writeSegment_(s_evScratch, keepN, nullptr, 0)) {
                 _spillFail++;
             }
         }
-        (void)path;
+        processed++;
+    }
+
+    if (moreOut && _segCount > 0) {
+        const uint8_t idx = _segHead;
+        if (_segs[idx].used) {
+            uint16_t n = 0;
+            if (loadSegmentEvents_(idx, s_evScratch, Tele::RAM_CAP, &n)) {
+                for (uint16_t i = 0; i < n; i++) {
+                    if (s_evScratch[i].epoch > 0 && s_evScratch[i].epoch <= afterEpoch) {
+                        *moreOut = true;
+                        break;
+                    }
+                }
+            } else {
+                *moreOut = true; // corrupt head still needs a pass
+            }
+        }
     }
     return removed;
 }
 
-uint32_t TeleStore::discardThrough(int32_t afterEpoch) {
+uint32_t TeleStore::discardThrough(int32_t afterEpoch, uint8_t maxFlashSegments) {
     if (afterEpoch == 0) return 0;
     if (_packInFlight) return 0;
-    const uint32_t r = discardRamThrough_(afterEpoch) + discardFlashThrough_(afterEpoch);
+    bool more = false;
+    const uint32_t r =
+        discardRamThrough_(afterEpoch) + discardFlashThrough_(afterEpoch, maxFlashSegments, &more);
+    if (more) {
+        requestReclaimThrough(afterEpoch);
+    } else if (_reclaimThrough > 0 && afterEpoch >= _reclaimThrough) {
+        _reclaimThrough = 0;
+    }
     return r;
 }
 

@@ -71,6 +71,9 @@ void MqttFsmClient::requestConnect() {
 void MqttFsmClient::requestDisconnect() {
     _disconnectRequested = true;
     _connectRequested = false;
+    if (_disconnectWaitStartMs == 0) {
+        _disconnectWaitStartMs = millis();
+    }
 }
 
 void MqttFsmClient::resetSession_() {
@@ -93,6 +96,8 @@ void MqttFsmClient::resetSession_() {
     _subPacketId = 0;
     _subTopic[0] = '\0';
     _disconnectFrameQueued = false;
+    _disconnectWaitStartMs = 0;
+    _blockConnectSinceMs = 0;
 }
 
 void MqttFsmClient::clearQos1Reply_() {
@@ -133,6 +138,8 @@ void MqttFsmClient::abortLocal(const char* reason) {
     resetSession_();
     _state = State::Idle;
     _disconnectRequested = false;
+    _disconnectWaitStartMs = 0;
+    _blockConnectSinceMs = 0;
     _connectRequested = false;
 }
 
@@ -287,6 +294,12 @@ void MqttFsmClient::tick(const Budgets& b) {
     if (_disconnectRequested) {
         // Опустошить исходящую очередь (например, удержанное online=false) до DISCONNECT;
         // stop() только после SEND OK, иначе CIPSEND рвётся и брокер держит online=true до LWT.
+        if (_disconnectWaitStartMs == 0) _disconnectWaitStartMs = now;
+        if ((int32_t)(now - _disconnectWaitStartMs) >
+            (int32_t)NetTiming::MQTT_DISCONNECT_DRAIN_WATCHDOG_MS) {
+            abortLocal("disconnect_wd");
+            return;
+        }
         auto sendBusy = [&]() -> bool {
             return _budgets.isTransportSendBusy &&
                    _budgets.isTransportSendBusy(_budgets.isTransportSendBusyCtx);
@@ -309,6 +322,7 @@ void MqttFsmClient::tick(const Budgets& b) {
         _state = State::Idle;
         _disconnectRequested = false;
         _disconnectFrameQueued = false;
+        _disconnectWaitStartMs = 0;
         return;
     }
 
@@ -412,8 +426,16 @@ bool MqttFsmClient::ensureTcp_() {
         // Не пускать CIPSTART, пока плоскость управления модема занята (например, CNTP).
         if (_budgets.shouldBlockConnect &&
             _budgets.shouldBlockConnect(_budgets.shouldBlockConnectCtx)) {
+            if (_blockConnectSinceMs == 0) _blockConnectSinceMs = now;
+            if ((int32_t)(now - _blockConnectSinceMs) >
+                (int32_t)NetTiming::MQTT_BLOCK_CONNECT_WATCHDOG_MS) {
+                // Снять orphan tx-lock через Client::stop → Sim800TcpTransport::stop.
+                abortLocal("block_connect_wd");
+                _connectRequested = true; // reconnect after unlock
+            }
             return false;
         }
+        _blockConnectSinceMs = 0;
         if (_net.connected()) {
             _tcpConnectStartMs = now;
             _mqttHandshakeStartMs = 0;

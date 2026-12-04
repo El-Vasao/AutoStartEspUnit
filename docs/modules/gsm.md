@@ -71,8 +71,11 @@ stateDiagram-v2
 - Перед **первым** `CIPSTART` после `Sim800TcpTransport::reset()` — один `AT+CIPSHUT` (тёплый модем после ребута ESP). Cooldown `CONNECT_RETRY_COOLDOWN_MS` между попытками.
 - `Client::connect` — **неблокирующий** kick `CIPSTART` (без wall-clock wait); иначе SoftAP/IWDT.
 - Watchdogs: connect (`CONNECT_WATCHDOG_MS`) сбрасывает залипший `_connecting`; send (`SEND_WATCHDOG_MS`) после `CIPSEND`/`>` без `SEND OK` — end send-epoch + CIPSHUT recover.
+- **`CLOSED` mid-send / orphan `_modemTxLocked`:** `_closeQueued`/`_recoverQueued` только после успешного enqueue; иначе retry в `tick`. Cooldown recover не оставляет orphan tx-lock. MQTT: `disconnect_wd` / `block_connect_wd` / Cellular `MQTT_DRAIN_ABORT_MS` → `abortLocal`/`abortSessionHard`.
 - **`SEND FAIL` / CIPSEND accept fail / CIPSTART accept fail** — fail-closed: session down + CIPSHUT recover (как send WD). MQTT RX всегда drain (mid-CIPSEND +IPD безопасен; post-send quiet нет).
 - После `STACK_RECOVER_REATTACH_THRESHOLD` CIPSHUT-recover без успешного `CONNECT OK` — `needsBearerReattach` → GSM `requestReattach` (status-first `SAPBR=2,1`).
+- URC **`RDY`**: `tcp.stop`+`reset` + soft-reboot note (модем перезапустился сам). Перед L4/`begin`/forced reboot — ESC (`0x1B`) на случай залипшего SMS text mode.
+- `modem_reboot` и leaveReady/L2: ожидание шины с потолком `BUS_WAIT_TIMEOUT_MS`, иначе `tcp.reset`+`at.reset` и всё равно CFUN. Forced reboot работает и вне READY (INIT/GPRS/ERROR).
 - Единый owner `GsmController::drainAtResult_()` (только из `update` и cooperate-pump): `takeResult` → TCP CIP* `consumeAtResult`, иначе GSM await absorb. `Sim800TcpTransport::tick` **не** вызывает `takeResult` (иначе non-CIP OK съедался бы мимо GSM).
 - RX: **`AT+CIPRXGET=0` → `AT+CIPHEAD=1` → `AT+CIPMUX=0`**. `CIPHEAD=1` обязателен: без него inbound TCP сырой и **дропается mid-CIPSEND** (`discardingTcpPayload_`) → обрезанный MQTT PUBLISH. Флаги ставятся только после **OK** на все три команды; `CIPSTART` — только после подтверждённого `CIPHEAD`. После `CIPSHUT` конфиг сбрасывается и переигрывается.
 - **CIPSEND payload TX:** `ModemUart::writeBytes` пишет чанками по 32 байта с `pollRx()` между ними — иначе длинный status full (~400B) забивает HW RX FIFO и режет хвост `+IPD` (`rx_incomplete have≪need`).
@@ -118,9 +121,9 @@ MQTT реализован **в прошивке** как неблокирующ�
 От дешёвого к дорогому в `handleError` (ERROR FSM):
 
 - **L1**: restart FSM (`begin` после cooldown)
-- **L2**: сброс IP-стека (`CIPSHUT`), wait bus idle
+- **L2**: сброс IP-стека (`CIPSHUT` + ESC), wait bus ≤ `BUS_WAIT_TIMEOUT_MS` иначе escalate к L4
 - **L3**: bearer reset (`SAPBR=0,1`), wait result
-- **L4**: модемный reset (`CFUN=1,1`), затем `gsmNoteModemSoftReboot`
+- **L4**: модемный reset (`CFUN=1,1` + ESC), затем `gsmNoteModemSoftReboot`
 
 После `ERROR_RECOVERY_MAX_CYCLES` (3) полных проходов — `GSM_NO_RESPONSE`, пауза `ERROR_RECOVERY_EXHAUSTED_MS` (5 мин), затем счётчик циклов обнуляется и три цикла начинаются снова. Это не один дополнительный медленный круг. `GSM_NO_RESPONSE` снимается на следующем READY. Каждый из L1–L4 ставит `_restartPending` и уходит в `begin()` → INIT, а не остаётся в ERROR.
 

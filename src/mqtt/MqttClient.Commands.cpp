@@ -601,7 +601,8 @@ void MqttClient::dispatchCommand_(const MqttCommand& cmd) {
             const int32_t after = cmd.hasAfter ? cmd.after : 0;
             logger.log(LogModule::MqttClient, "telemetry id=%s after=%ld\n", cmd.id, (long)after);
             syncTeleAnchor_();
-            (void)_tele.discardThrough(after);
+            // Pace flash reclaim (1 segment here, rest in tickPersist) so SIM800 RX is not starved.
+            (void)_tele.discardThrough(after, 1);
             _telemetryPullAfter = after;
             _telemetryPullPending = true;
             PendingReply pr{};

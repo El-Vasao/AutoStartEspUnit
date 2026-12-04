@@ -134,7 +134,15 @@ void GsmController::handleUrc(const char* line) {
         strlcpy(_cclkSnap, line, sizeof(_cclkSnap));
         return;
     }
-    if (strcmp(line, "RDY") == 0 || strcmp(line, "Call Ready") == 0 || strcmp(line, "SMS Ready") == 0) {
+    if (strcmp(line, "RDY") == 0) {
+        // Модем перезапустился сам — TCP-сессия мертва; не оставлять orphan CIPSEND/CIPCLOSE.
+        ev(10);
+        _stack.tcp.stop("modem_rdy");
+        _stack.tcp.reset();
+        gsmNoteModemSoftReboot(false);
+        return;
+    }
+    if (strcmp(line, "Call Ready") == 0 || strcmp(line, "SMS Ready") == 0) {
         ev(10);
         return;
     }

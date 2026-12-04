@@ -211,9 +211,11 @@ private:
     bool _reattachRequested{false};
     bool _userRebootRequested{false};
     uint8_t _rebootStep{0};
+    uint32_t _rebootBusWaitSinceMs{0};
     bool _mqttHardDropPending{false};
     uint32_t _reattachCooldownUntilMs{0};
     uint8_t _reattachBackoffStep{0};
+    uint32_t _reattachBusWaitSinceMs{0};
 
     // --- URC/парсинг строк ---
     int8_t _cregStat{-1};            ///< -1 неизвестно, иначе stat из +CREG
@@ -245,6 +247,8 @@ private:
     bool _restartPending{false};
     /// ERROR L2/L3: ждём CIPSHUT / SAPBR0, прежде чем запустить begin().
     bool _errorRecoveryCmdPending{false};
+    /// Когда началось ожидание свободной шины на L2 (0 = не ждём).
+    uint32_t _errorRecoveryBusSinceMs{0};
     /// Завершённые циклы L1→L4 с последнего READY; потолок — ERROR_RECOVERY_MAX_CYCLES.
     uint8_t _errorRecoveryCycles{0};
     uint32_t _postLockQuietUntilMs{0};
@@ -358,6 +362,12 @@ private:
     bool sendAt(const char* cmd, const char* tag, AwaitKind kind, uint32_t timeoutMs);
     /// Остановить TCP и перейти в GPRS_ATTACH только когда шина AT свободна (отложенный уход C1).
     void leaveReadyForReattach_(const char* why);
+    /// ESC из текстового режима SMS (на случай застрявшего AT+CMGS).
+    void abortSmsTextModeEsc_();
+    /// modem_reboot вне READY: дождаться/сбросить шину и CFUN.
+    void serviceForcedModemReboot_();
+    /// Общий путь CFUN после сброса шины (L4 / UI reboot).
+    void forceModemCfunReset_(const char* why);
     void beginAwait(AwaitKind kind, uint32_t timeoutMs);
     bool awaitTimedOut(uint32_t now) const;
     void resetAwait();

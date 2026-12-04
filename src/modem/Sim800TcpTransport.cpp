@@ -38,6 +38,7 @@ void Sim800TcpTransport::reset() {
     clearIpConfigFlags_();
     _didInitialCipShut = false;
     _closeQueued = false;
+    _closeNeeded = false;
     _recoverQueued = false;
     _needsBearerReattach = false;
     _stackRecoverCount = 0;
@@ -111,17 +112,25 @@ void Sim800TcpTransport::forceStackRecover_(const char* reason) {
     const uint32_t now = _lastNowMs ? _lastNowMs : millis();
     if (_lastStackRecoverMs != 0 &&
         (int32_t)(now - _lastStackRecoverMs) < (int32_t)Sim800Tcp::STACK_RECOVER_COOLDOWN_MS) {
+        // Cooldown: не оставлять orphan tx-lock без живого CIPSEND — иначе drain MQTT клинит навсегда.
+        if (_modemTxLocked && !_sendInProgress && !_recoverQueued) {
+            logger.log(LogModule::Sim800TcpTransport,
+                       "stack recovery cooldown — drop orphan tx lock (%s)\n", reason ? reason : "?");
+            _modemTxLocked = false;
+        }
         return;
     }
     _lastStackRecoverMs = now;
     clearIpConfigFlags_();
     _didInitialCipShut = false;
     _closeQueued = false;
+    _closeNeeded = false;
     if (!_recoverQueued) {
         if (_at.enqueueHigh({ "AT+CIPSHUT", Sim800Tcp::CIPSHUT_TIMEOUT_MS, atExpectMask(AtSession::Expect::Ok), nullptr, "CIPSHUT" })) {
             _recoverQueued = true;
             logger.log(LogModule::Sim800TcpTransport, "stack recovery CIPSHUT (%s)\n", reason ? reason : "?");
         } else {
+            // Флаг только после успешной постановки — tick повторит через orphan/cooldown.
             logger.log(LogModule::Sim800TcpTransport, "stack recovery: CIPSHUT not queued (%s)\n", reason ? reason : "?");
         }
     }
@@ -130,6 +139,20 @@ void Sim800TcpTransport::forceStackRecover_(const char* reason) {
         _needsBearerReattach = true;
         logger.log(LogModule::Sim800TcpTransport, "stack recovery threshold -> bearer reconnect\n");
     }
+}
+
+bool Sim800TcpTransport::tryEnqueueCipClose_() {
+    if (_closeQueued) return true;
+    // CIPMUX=0 (одно соединение): CIPCLOSE без id канала.
+    AtSession::Request r{ "AT+CIPCLOSE", Sim800Tcp::AT_CONFIG_TIMEOUT_MS, atExpectMask(AtSession::Expect::Ok), nullptr, "CIPCLOSE" };
+    if (!_at.enqueue(r)) {
+        _closeNeeded = true;
+        logger.log(LogModule::Sim800TcpTransport, "CIPCLOSE not queued — will retry\n");
+        return false;
+    }
+    _closeQueued = true;
+    _closeNeeded = false;
+    return true;
 }
 
 bool Sim800TcpTransport::connectStart(const char* host, uint16_t port) {
@@ -182,11 +205,8 @@ void Sim800TcpTransport::stop(const char* reason) {
         logger.logSerialOnly(LogModule::Sim800TcpTransport, "calling stop()\n");
     }
     // CIPCLOSE только если сокет ещё считается живым (URC CLOSED его уже снёс).
-    if (wasConnectedOrConnecting && !_closeQueued) {
-        _closeQueued = true;
-        // CIPMUX=0 (одно соединение): CIPCLOSE без id канала.
-        AtSession::Request r{ "AT+CIPCLOSE", Sim800Tcp::AT_CONFIG_TIMEOUT_MS, atExpectMask(AtSession::Expect::Ok), nullptr, "CIPCLOSE" };
-        (void)_at.enqueue(r);
+    if (wasConnectedOrConnecting) {
+        (void)tryEnqueueCipClose_();
     }
 }
 
@@ -197,6 +217,7 @@ void Sim800TcpTransport::noteExternalCipShut() {
     _connected = false;
     _connecting = false;
     _closeQueued = false;
+    _closeNeeded = false;
     endSendEpoch_();
     logger.log(LogModule::Sim800TcpTransport, "noteExternalCipShut (time sync)\n");
 }
@@ -285,6 +306,16 @@ void Sim800TcpTransport::tick(uint32_t nowMs) {
         forceStackRecover_("send_wd");
     }
 
+    // Повтор CIPCLOSE, если stop() не влез в очередь.
+    if (_closeNeeded && !_closeQueued) {
+        (void)tryEnqueueCipClose_();
+    }
+
+    // CLOSED mid-send / неудачный CIPSHUT: orphan lock без живого CIPSEND — снова CIPSHUT.
+    if (_modemTxLocked && !_sendInProgress && !_recoverQueued) {
+        forceStackRecover_("tx_lock_orphan");
+    }
+
     // Done у AtSession забирает только GsmController::drainAtResult_ (забрать → потребить → поглотить).
 
     // Начать запечатанный CIPSEND, если уже звали flushSend().
@@ -297,6 +328,7 @@ bool Sim800TcpTransport::consumeAtResult(const AtSession::Result& r) {
     if (!r.tag) return false;
     if (strcmp(r.tag, "CIPCLOSE") == 0) {
         _closeQueued = false;
+        _closeNeeded = false;
         return true;
     }
     if (strcmp(r.tag, "CIPSHUT") == 0) {

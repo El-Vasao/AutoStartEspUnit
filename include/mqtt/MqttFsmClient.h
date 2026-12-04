@@ -164,6 +164,8 @@ private:
     bool _connectRequested{false};
     bool _disconnectRequested{false};
     bool _disconnectFrameQueued{false}; ///< DISCONNECT уже в TX; ждём SEND OK перед stop()
+    uint32_t _disconnectWaitStartMs{0};  ///< сторож зависшего graceful disconnect
+    uint32_t _blockConnectSinceMs{0};    ///< сторож Idle + shouldBlockConnect
     bool _subRequested{false};
     bool _awaitingSuback{false};
     bool _subscribeConfirmed{false};
