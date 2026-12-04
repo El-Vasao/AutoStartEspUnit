@@ -21,15 +21,13 @@ enum class TeleKindId : uint8_t {
     T1 = 2,
     T2 = 3,
     T3 = 4,
-    Inputs = 5,
-    Relays = 6,
-    Count = 7,
+    Count = 5,
 };
 
 struct TeleEventRam {
     uint32_t uptimeMs{0};
     uint8_t kind{0};
-    int16_t valueX100{0}; ///< V×100, °C×100, engine 0/100, inputs/relays bitmask
+    int16_t valueX100{0}; ///< V×100, °C×100, engine 0/100
 };
 
 struct TeleEventFlash {
@@ -55,7 +53,6 @@ public:
     uint32_t nvsSeedEpoch() const { return _nvsSeedEpoch; }
 
     bool ingest(TeleKindId kind, float value, uint32_t uptimeMs, bool mqttOnline);
-    bool ingestDiscrete(TeleKindId kind, uint16_t bits, uint32_t uptimeMs);
 
     /// QoS1 in-flight cursor only (ring cut is discardThrough).
     void noteTelePuback(uint32_t nowMs);
@@ -78,7 +75,7 @@ public:
     /// Discard events with epoch ≤ afterEpoch. afterEpoch==0 discards nothing. Returns events removed.
     uint32_t discardThrough(int32_t afterEpoch);
 
-    /// `{dropped?,samples:[{t,v|eng|t1|t2|t3|inputs|relays}]}`. afterEpoch==0 includes all encodable samples.
+    /// `{dropped?,samples:[{t,v|eng|t1|t2|t3}]}`. afterEpoch==0 includes all encodable samples.
     uint8_t encodePackJsonAfter(Print& p, int32_t afterEpoch, uint8_t maxEvents);
     uint8_t encodePackJson(Print& p, uint8_t maxEvents);
     void markPackDelivered();

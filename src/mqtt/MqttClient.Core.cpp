@@ -856,16 +856,7 @@ void MqttClient::ingestTeleFromSnapshot_(const StatusSnapshot& snap, uint32_t no
         else if (snap.tempSensors[i].id != 1) continue;
         (void)_tele.ingest(k, snap.tempSensors[i].t, nowMs, online);
     }
-    uint16_t inputsBits = 0;
-    for (int i = 0; i < HardwareLimits::INPUTS; i++) {
-        if (snap.inputState[i]) inputsBits = static_cast<uint16_t>(inputsBits | (1u << i));
-    }
-    uint16_t relaysBits = 0;
-    for (int i = 0; i < HardwareLimits::RELAYS; i++) {
-        if (snap.relayState[i]) relaysBits = static_cast<uint16_t>(relaysBits | (1u << i));
-    }
-    (void)_tele.ingest(TeleKindId::Inputs, static_cast<float>(inputsBits), nowMs, online);
-    (void)_tele.ingest(TeleKindId::Relays, static_cast<float>(relaysBits), nowMs, online);
+    // Relays/inputs stay on /state only — not in the telemetry ring.
     _lastTeleIngestMs = nowMs;
 }
 

@@ -79,23 +79,6 @@ static void test_engine_no_coalesce() {
     TEST_ASSERT_EQUAL_UINT16(3, store.ramUsed());
 }
 
-static void test_discrete_inputs_relays() {
-    TeleStore store;
-    store.begin();
-    store.setAnchor(1000, 0);
-    TEST_ASSERT_TRUE(store.ingestDiscrete(TeleKindId::Inputs, 0x00AB, 50));
-    TEST_ASSERT_FALSE(store.ingestDiscrete(TeleKindId::Inputs, 0x00AB, 60));
-    TEST_ASSERT_TRUE(store.ingestDiscrete(TeleKindId::Relays, 0x0003, 70));
-    TEST_ASSERT_EQUAL_UINT16(2, store.ramUsed());
-
-    BufPrint out;
-    const uint8_t n = store.encodePackJsonAfter(out, 0, Tele::PACK_EVENTS_MAX);
-    TEST_ASSERT_EQUAL_UINT8(2, n);
-    TEST_ASSERT_NOT_NULL(strstr(out.data(), "\"inputs\":171"));
-    TEST_ASSERT_NOT_NULL(strstr(out.data(), "\"relays\":3"));
-    store.abandonPack();
-}
-
 static void test_pack_json_uses_epoch() {
     TeleStore store;
     store.begin();
@@ -155,7 +138,6 @@ int main(int, char**) {
     RUN_TEST(test_ingest_coalesce_voltage);
     RUN_TEST(test_coalesce_overwrites_within_window);
     RUN_TEST(test_engine_no_coalesce);
-    RUN_TEST(test_discrete_inputs_relays);
     RUN_TEST(test_pack_json_uses_epoch);
     RUN_TEST(test_encode_after_filters);
     RUN_TEST(test_spill_requires_anchor);

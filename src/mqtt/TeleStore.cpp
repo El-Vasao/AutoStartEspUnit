@@ -131,15 +131,12 @@ bool TeleStore::kindCoalesces_(TeleKindId kind) {
 }
 
 bool TeleStore::kindDiscrete_(TeleKindId kind) {
-    return kind == TeleKindId::Engine || kind == TeleKindId::Inputs || kind == TeleKindId::Relays;
+    return kind == TeleKindId::Engine;
 }
 
 int16_t TeleStore::scaleValue_(TeleKindId kind, float value) {
     if (kind == TeleKindId::Engine) {
         return value >= 0.5f ? 100 : 0;
-    }
-    if (kind == TeleKindId::Inputs || kind == TeleKindId::Relays) {
-        return (int16_t)(uint16_t)value;
     }
     if (!isfinite(value)) return 0;
     const float scaled = value * 100.0f;
@@ -155,8 +152,6 @@ const char* TeleStore::kindWire_(TeleKindId kind) {
         case TeleKindId::T1: return "t1";
         case TeleKindId::T2: return "t2";
         case TeleKindId::T3: return "t3";
-        case TeleKindId::Inputs: return "inputs";
-        case TeleKindId::Relays: return "relays";
         default: return "?";
     }
 }
@@ -164,11 +159,6 @@ const char* TeleStore::kindWire_(TeleKindId kind) {
 void TeleStore::emitSampleValue_(Print& p, uint8_t kind, int16_t valueX100) {
     if (kind == static_cast<uint8_t>(TeleKindId::Engine)) {
         p.print(valueX100 >= 50 ? "true" : "false");
-        return;
-    }
-    if (kind == static_cast<uint8_t>(TeleKindId::Inputs) ||
-        kind == static_cast<uint8_t>(TeleKindId::Relays)) {
-        p.print(static_cast<long>(valueX100));
         return;
     }
     const int32_t v = valueX100;
@@ -257,17 +247,6 @@ bool TeleStore::pushRam_(TeleKindId kind, int16_t valueX100, uint32_t uptimeMs) 
 bool TeleStore::ingest(TeleKindId kind, float value, uint32_t uptimeMs, bool mqttOnline) {
     (void)mqttOnline;
     const int16_t vx = scaleValue_(kind, value);
-    if (!shouldAccept_(kind, vx, uptimeMs)) return false;
-    if (!pushRam_(kind, vx, uptimeMs)) {
-        _dropped++;
-        return false;
-    }
-    return true;
-}
-
-bool TeleStore::ingestDiscrete(TeleKindId kind, uint16_t bits, uint32_t uptimeMs) {
-    if (kind != TeleKindId::Inputs && kind != TeleKindId::Relays) return false;
-    const int16_t vx = (int16_t)bits;
     if (!shouldAccept_(kind, vx, uptimeMs)) return false;
     if (!pushRam_(kind, vx, uptimeMs)) {
         _dropped++;

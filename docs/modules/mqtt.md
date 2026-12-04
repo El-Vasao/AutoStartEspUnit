@@ -120,8 +120,8 @@ Retained JSON:
 ### `/telemetry` (кольцо)
 
 - Ingest в RAM (`Telemetry::RAM_CAP` ping-pong) → spill на LittleFS (`/tele/s*`) по правилам wear; без sync — только RAM FIFO.
-- Пороги записи в кольцо: `Telemetry::VOLTAGE_EPS_V`, `Telemetry::TEMP_EPS_C`, coalesce `Telemetry::COALESCE_MS`; `engine` / `inputs` / `relays` — на изменение (без EPS).
-- Pack на `/telemetry`: `{dropped?,samples:[{t:epoch,v|eng|t1|t2|t3|inputs|relays}]}`, QoS1, **no retain**. Только после `cmd=telemetry` (+ опционально `"after":epoch`).
+- Пороги записи в кольцо: `Telemetry::VOLTAGE_EPS_V`, `Telemetry::TEMP_EPS_C`, coalesce `Telemetry::COALESCE_MS`; `engine` — на изменение. Реле и входы **только** в `/state`, в кольцо не пишутся.
+- Pack на `/telemetry`: `{dropped?,samples:[{t:epoch,v|eng|t1|t2|t3}]}`, QoS1, **no retain**. Только после `cmd=telemetry` (+ опционально `"after":epoch`).
 - На команде: `discardThrough(after)` — отрез кольца по `after`, не по PUBACK. PUBACK лишь снимает in-flight pack; повтор pull шлёт следующий pack.
 - Retained last-known gauge **нет**; графики только из кольца.
 
