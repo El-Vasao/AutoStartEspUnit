@@ -225,11 +225,11 @@ bool mqttStatusHasSignificantChanges(const StatusSnapshot& cur, const StatusSnap
                                      const BaseConfig& cfg) {
     if (strcmp(cur.modeName, prev.modeName) != 0) return true;
     if (timeMetaChanged(cur, prev)) return true;
-    if (voltageChanged(cur, prev, JsonBytes::Mqtt::STATUS_VOLTAGE_EPS)) return true;
-    if (cur.engineRunning != prev.engineRunning) return true;
     if (anyInputChanged(cur, prev)) return true;
     if (anyRelayChanged(cur, prev)) return true;
-    if (anyTempChanged(cur, prev, JsonBytes::Mqtt::STATUS_TEMP_EPS)) return true;
+    if (cur.engineRunning != prev.engineRunning) return true;
+    if (voltageChanged(cur, prev, StateEdge::VOLTAGE_EPS_V)) return true;
+    if (anyTempChanged(cur, prev, StateEdge::TEMP_EPS_C)) return true;
     if (csqChanged(cur, prev)) return true;
     if (programIdsChanged(cur, prev)) return true;
     if (timerRemainingChanged(cur, prev)) return true;
@@ -238,27 +238,23 @@ bool mqttStatusHasSignificantChanges(const StatusSnapshot& cur, const StatusSnap
     if (cur.batterySaverRuntime != prev.batterySaverRuntime) return true;
     if (cur.batterySaverAllowed != prev.batterySaverAllowed) return true;
     if (anyTriggerChanged(cur, prev, cfg)) return true;
-    if (lastErrChanged(cur, prev)) return true;
-    if (cur.lastErrCount > 0) return true;
     return false;
 }
 
 bool mqttStatusHasEdgeChanges(const StatusSnapshot& cur, const StatusSnapshot& prev,
                               const BaseConfig& cfg) {
     if (strcmp(cur.modeName, prev.modeName) != 0) return true;
-    if (cur.engineRunning != prev.engineRunning) return true;
     if (anyInputChanged(cur, prev)) return true;
     if (anyRelayChanged(cur, prev)) return true;
+    if (cur.engineRunning != prev.engineRunning) return true;
+    if (voltageChanged(cur, prev, StateEdge::VOLTAGE_EPS_V)) return true;
+    if (anyTempChanged(cur, prev, StateEdge::TEMP_EPS_C)) return true;
     if (programIdsChanged(cur, prev)) return true;
     if (cur.thermostatRuntime != prev.thermostatRuntime) return true;
     if (cur.thermostatAllowed != prev.thermostatAllowed) return true;
     if (cur.batterySaverRuntime != prev.batterySaverRuntime) return true;
     if (cur.batterySaverAllowed != prev.batterySaverAllowed) return true;
     if (anyTriggerChanged(cur, prev, cfg)) return true;
-    if (voltageChanged(cur, prev, JsonBytes::Mqtt::EDGE_VOLTAGE_EPS)) return true;
-    if (anyTempChanged(cur, prev, JsonBytes::Mqtt::EDGE_TEMP_EPS)) return true;
-    if (lastErrChanged(cur, prev)) return true;
-    if (cur.lastErrCount > 0) return true;
     return false;
 }
 
@@ -292,11 +288,10 @@ void emitMqttStatusJson(const StatusSnapshot& s, const BaseConfig& cfg, Print& p
         bool h = false;
         comma(p, &h);
         p.print("\"voltage\":");
-        if (s.voltageValid) {
+        if (s.voltageValid)
             p.print(s.voltage);
-        } else {
+        else
             p.print("null");
-        }
         comma(p, &h);
         p.print("\"engine\":");
         p.print(s.engineRunning ? "true" : "false");
@@ -364,13 +359,45 @@ void emitMqttStatusJson(const StatusSnapshot& s, const BaseConfig& cfg, Print& p
     }
     p.print('}');
 
-    if (s.lastErrCount > 0) {
-        comma(p, &c);
-        p.print("\"err\":");
-        printLastErrArrayValue(p, s);
-    }
-
     p.print('}');
+}
+
+static void printHashHex8(Print& p, uint32_t h) {
+    char buf[9];
+    snprintf(buf, sizeof buf, "%08x", (unsigned)h);
+    p.print(buf);
+}
+
+void emitMqttMetaJson(const char* fwVersion, uint8_t proto, uint32_t prgListFnv, uint32_t hwMapFnv,
+                      uint32_t trigMapFnv, Print& p) {
+    p.print("{\"fw\":\"");
+    json_escape::writeEscaped(p, fwVersion ? fwVersion : "");
+    p.print("\",\"proto\":");
+    p.print(static_cast<unsigned>(proto));
+    p.print(",\"prgList\":\"");
+    printHashHex8(p, prgListFnv);
+    p.print("\",\"hwMap\":\"");
+    printHashHex8(p, hwMapFnv);
+    p.print("\",\"trigMap\":\"");
+    printHashHex8(p, trigMapFnv);
+    p.print("\"}");
+}
+
+void emitMqttErrPackJson(const ErrorSnapshotEntry* events, uint8_t n, const int32_t* epochs, Print& p) {
+    p.print("{\"events\":[");
+    if (events && epochs) {
+        for (uint8_t i = 0; i < n && i < ErrorHistory::CAPACITY; i++) {
+            if (i) p.print(',');
+            p.print("{\"t\":");
+            p.print(static_cast<long>(epochs[i]));
+            p.print(",\"code\":");
+            p.print(static_cast<unsigned>(events[i].code));
+            p.print(",\"active\":");
+            p.print(events[i].active ? "true" : "false");
+            p.print('}');
+        }
+    }
+    p.print("]}");
 }
 
 void emitMqttStatusDeltaJson(const StatusSnapshot& cur, const StatusSnapshot& prev, const BaseConfig& cfg,
@@ -404,23 +431,22 @@ void emitMqttStatusDeltaJson(const StatusSnapshot& cur, const StatusSnapshot& pr
         printTimeObject(p, cur);
     }
 
-    const bool hwVolt = voltageChanged(cur, prev, JsonBytes::Mqtt::STATUS_VOLTAGE_EPS);
-    const bool hwEng = cur.engineRunning != prev.engineRunning;
     const bool hwIn = anyInputChanged(cur, prev);
     const bool hwRel = anyRelayChanged(cur, prev);
-    const bool hwTemp = anyTempChanged(cur, prev, JsonBytes::Mqtt::STATUS_TEMP_EPS);
-    if (hwVolt || hwEng || hwIn || hwRel || hwTemp) {
+    const bool hwEng = cur.engineRunning != prev.engineRunning;
+    const bool hwV = voltageChanged(cur, prev, StateEdge::VOLTAGE_EPS_V);
+    const bool hwTemp = anyTempChanged(cur, prev, StateEdge::TEMP_EPS_C);
+    if (hwIn || hwRel || hwEng || hwV || hwTemp) {
         comma(p, &c);
         p.print("\"io\":{");
         bool h = false;
-        if (hwVolt) {
+        if (hwV) {
             comma(p, &h);
             p.print("\"voltage\":");
-            if (cur.voltageValid) {
+            if (cur.voltageValid)
                 p.print(cur.voltage);
-            } else {
+            else
                 p.print("null");
-            }
         }
         if (hwEng) {
             comma(p, &h);
@@ -458,10 +484,8 @@ void emitMqttStatusDeltaJson(const StatusSnapshot& cur, const StatusSnapshot& pr
             p.print("\"temps\":{");
             bool sk = false;
             for (int i = 0; i < HardwareLimits::SENSORS; i++) {
-                if (!tempSensorChanged(cur.tempSensors[i], prev.tempSensors[i],
-                                       JsonBytes::Mqtt::STATUS_TEMP_EPS))
-                    continue;
                 if (!cur.tempSensors[i].id) continue;
+                if (!tempSensorChanged(cur.tempSensors[i], prev.tempSensors[i], StateEdge::TEMP_EPS_C)) continue;
                 comma(p, &sk);
                 ChannelSilk::printJsonKey(p, cur.tempSensors[i].id, ChannelSilk::Kind::Sensor);
                 printTempSensorObject(p, cur.tempSensors[i]);
@@ -592,12 +616,6 @@ void emitMqttStatusDeltaJson(const StatusSnapshot& cur, const StatusSnapshot& pr
             }
         }
         p.print('}');
-    }
-
-    if (cur.lastErrCount > 0) {
-        comma(p, &c);
-        p.print("\"err\":");
-        printLastErrArrayValue(p, cur);
     }
 
     p.print('}');

@@ -36,6 +36,7 @@ enum class LogModule : uint8_t {
     Sim800TcpTransport,
     Starter,
     ThermostatManager,
+    TeleStore,
     TimeSyncManager,
     TriggerManager,
     WebServer,
@@ -64,6 +65,7 @@ inline const char* logModuleName(LogModule m) {
         case LogModule::SensorsController:      return "SensorsController";
         case LogModule::Sim800TcpTransport:     return "Sim800TcpTransport";
         case LogModule::Starter:                return "Starter";
+        case LogModule::TeleStore:              return "TeleStore";
         case LogModule::ThermostatManager:      return "ThermostatManager";
         case LogModule::TimeSyncManager:        return "TimeSyncManager";
         case LogModule::TriggerManager:         return "TriggerManager";

@@ -231,27 +231,9 @@ bool MqttClient::stageReply_(const PendingReply& pr) {
     bool ok = false;
     if (pr.kind == PendingKind::Thin || pr.kind == PendingKind::Status) {
         ok = publishThinReply_(pr.id, pr.code, pr.statusSeq);
-    } else if (pr.kind == PendingKind::List) {
-        // Тело с retain=false, чтобы слот хеша у брокера остался; затем тонкий OK.
-        if (publishProgramsBody_()) {
-            ok = publishThinReply_(pr.id, MqttCmd::CODE_OK);
-        } else {
-            ok = publishThinReply_(pr.id, MqttCmd::CODE_UNPROCESSABLE);
-        }
-    } else if (pr.kind == PendingKind::HwMap) {
-        const bool a = publishHwMapBody_();
-        if (a) {
-            ok = publishThinReply_(pr.id, MqttCmd::CODE_OK);
-        } else {
-            ok = publishThinReply_(pr.id, MqttCmd::CODE_UNPROCESSABLE);
-        }
-    } else if (pr.kind == PendingKind::TrigMap) {
-        const bool b = publishTrigMapBody_();
-        if (b) {
-            ok = publishThinReply_(pr.id, MqttCmd::CODE_OK);
-        } else {
-            ok = publishThinReply_(pr.id, MqttCmd::CODE_UNPROCESSABLE);
-        }
+    } else if (pr.kind == PendingKind::List || pr.kind == PendingKind::HwMap ||
+               pr.kind == PendingKind::TrigMap) {
+        ok = publishCatalogReply_(pr.kind, pr.id);
     }
 
     if (ok) return true;
@@ -272,16 +254,9 @@ void MqttClient::flushPending_() {
         bool ok = false;
         if (pr.kind == PendingKind::Thin || pr.kind == PendingKind::Status) {
             ok = publishThinReply_(pr.id, pr.code, pr.statusSeq);
-        } else if (pr.kind == PendingKind::List) {
-            if (publishProgramsBody_()) {
-                ok = publishThinReply_(pr.id, MqttCmd::CODE_OK);
-            } else {
-                ok = publishThinReply_(pr.id, MqttCmd::CODE_UNPROCESSABLE);
-            }
-        } else if (pr.kind == PendingKind::HwMap) {
-            ok = publishThinReply_(pr.id, publishHwMapBody_() ? MqttCmd::CODE_OK : MqttCmd::CODE_UNPROCESSABLE);
-        } else if (pr.kind == PendingKind::TrigMap) {
-            ok = publishThinReply_(pr.id, publishTrigMapBody_() ? MqttCmd::CODE_OK : MqttCmd::CODE_UNPROCESSABLE);
+        } else if (pr.kind == PendingKind::List || pr.kind == PendingKind::HwMap ||
+                   pr.kind == PendingKind::TrigMap) {
+            ok = publishCatalogReply_(pr.kind, pr.id);
         }
         if (!ok) break;
         for (uint8_t i = 1; i < _pendingCount; i++) {
@@ -312,6 +287,7 @@ bool MqttClient::validateArgs_(const MqttCommand& cmd, MqttCmdErr& errOut) const
         case MqttCommandKind::Seq:
         case MqttCommandKind::HwMap:
         case MqttCommandKind::TrigMap:
+        case MqttCommandKind::Telemetry:
         case MqttCommandKind::Reboot:
             return true;
         case MqttCommandKind::Set:
@@ -561,11 +537,12 @@ void MqttClient::dispatchCommand_(const MqttCommand& cmd) {
             return;
         }
         case MqttCommandKind::List: {
-            logger.log(LogModule::MqttClient, "list id=%s\n", cmd.id);
+            logger.log(LogModule::MqttClient, "prglist id=%s\n", cmd.id);
             PendingReply pr{};
             pr.kind = PendingKind::List;
             strlcpy(pr.id, cmd.id, sizeof(pr.id));
             pr.code = MqttCmd::CODE_OK;
+            finalizeIdRing_(pr.id, pr.code);
             (void)stageReply_(pr);
             return;
         }
@@ -606,6 +583,7 @@ void MqttClient::dispatchCommand_(const MqttCommand& cmd) {
             pr.kind = PendingKind::HwMap;
             strlcpy(pr.id, cmd.id, sizeof(pr.id));
             pr.code = MqttCmd::CODE_OK;
+            finalizeIdRing_(pr.id, pr.code);
             (void)stageReply_(pr);
             return;
         }
@@ -615,6 +593,22 @@ void MqttClient::dispatchCommand_(const MqttCommand& cmd) {
             pr.kind = PendingKind::TrigMap;
             strlcpy(pr.id, cmd.id, sizeof(pr.id));
             pr.code = MqttCmd::CODE_OK;
+            finalizeIdRing_(pr.id, pr.code);
+            (void)stageReply_(pr);
+            return;
+        }
+        case MqttCommandKind::Telemetry: {
+            const int32_t after = cmd.hasAfter ? cmd.after : 0;
+            logger.log(LogModule::MqttClient, "telemetry id=%s after=%ld\n", cmd.id, (long)after);
+            syncTeleAnchor_();
+            (void)_tele.discardThrough(after);
+            _telemetryPullAfter = after;
+            _telemetryPullPending = true;
+            PendingReply pr{};
+            pr.kind = PendingKind::Thin;
+            strlcpy(pr.id, cmd.id, sizeof(pr.id));
+            pr.code = MqttCmd::CODE_OK;
+            finalizeIdRing_(pr.id, pr.code);
             (void)stageReply_(pr);
             return;
         }

@@ -5,6 +5,9 @@
 #include "common/Logger.h"
 #include "common/Constants.h"
 #include "fs/FsManager.h"
+#if !defined(UNIT_TEST)
+#include "mqtt/MqttClient.h"
+#endif
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -227,6 +230,10 @@ void OtaHandler::onModeExit() {
 void OtaHandler::begin() {
     logger.log(LogModule::OtaHandler, "OTA update started (stream)\n");
     core.logHeapSnapshot("ota_mode_begin");
+#if !defined(UNIT_TEST)
+    // Free tele flash headroom for OTA UI payload (keep a few newest segments).
+    core.getMQTT().trimTeleFlash(4);
+#endif
     // Парсер и открытый файл сбрасываем здесь, на цикле. Кольцо и флаги HTTP не трогаем: байты и финал могли прийти раньше.
     resetStreamState();
     _phase = Phase::Header;

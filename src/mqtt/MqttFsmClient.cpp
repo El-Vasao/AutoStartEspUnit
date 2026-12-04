@@ -75,7 +75,11 @@ void MqttFsmClient::requestDisconnect() {
 
 void MqttFsmClient::resetSession_() {
     clearTxQueue_();
-    clearQos1Reply_();
+    if (_qos1ReplyActive) {
+        finishQos1_(false);
+    } else {
+        clearQos1Reply_();
+    }
     _rxLen = 0;
     _rxAssembleStartMs = 0;
     _tcpConnectStartMs = 0;
@@ -92,11 +96,24 @@ void MqttFsmClient::resetSession_() {
 }
 
 void MqttFsmClient::clearQos1Reply_() {
+    const uint16_t pid = _qos1ReplyPacketId;
+    const bool wasActive = _qos1ReplyActive;
     _qos1ReplyActive = false;
     _qos1ReplyDupSent = false;
     _qos1ReplyPacketId = 0;
     _qos1ReplyLen = 0;
     _qos1ReplySentMs = 0;
+    (void)pid;
+    (void)wasActive;
+}
+
+void MqttFsmClient::finishQos1_(bool acked) {
+    const uint16_t pid = _qos1ReplyPacketId;
+    const bool wasActive = _qos1ReplyActive;
+    clearQos1Reply_();
+    if (wasActive && _qos1DoneCb) {
+        _qos1DoneCb(_qos1DoneCtx, pid, acked);
+    }
 }
 
 uint16_t MqttFsmClient::allocPacketId_() {
@@ -381,8 +398,8 @@ void MqttFsmClient::tickQos1Reply_(uint32_t now) {
             return;
         }
     }
-    logger.log(LogModule::MqttFsmClient, "QoS1 reply exhausted pid=%u\n", (unsigned)_qos1ReplyPacketId);
-    clearQos1Reply_();
+    logger.log(LogModule::MqttFsmClient, "QoS1 exhausted pid=%u\n", (unsigned)_qos1ReplyPacketId);
+    finishQos1_(false);
 }
 
 bool MqttFsmClient::ensureTcp_() {
@@ -653,7 +670,7 @@ bool MqttFsmClient::parseOneFrame_() {
         uint16_t pid = 0;
         if (mqtt_wire::parsePuback(p, h.remLen, pid)) {
             if (_qos1ReplyActive && pid == _qos1ReplyPacketId) {
-                clearQos1Reply_();
+                finishQos1_(true);
             }
         }
     } else if (pktType == mqtt_wire::packet::Publish) {
@@ -772,8 +789,8 @@ bool MqttFsmClient::buildPublish_(const char* topic, const uint8_t* payload, uin
     const uint16_t topicLen = (uint16_t)strnlen(topic, TOPIC_MAX);
     if (topicLen == 0 || topicLen >= TOPIC_MAX) return false;
 
-    // Ctrl QoS1: не больше одной копии незавершённого ответа.
-    if (cls == OutClass::Ctrl && qos == 1 && _qos1ReplyActive) return false;
+    // Shared one-in-flight QoS1 (reply + tele/err packs).
+    if (qos == 1 && _qos1ReplyActive) return false;
 
     uint8_t* slot = nullptr;
     uint16_t cap = 0;
@@ -805,7 +822,7 @@ bool MqttFsmClient::buildPublish_(const char* topic, const uint8_t* payload, uin
         commitQueueSlot_(n, cls, teleKind);
     }
 
-    if (cls == OutClass::Ctrl && qos == 1) {
+    if (qos == 1) {
         if (n <= NetTiming::MQTT_REPLY_QOS1_COPY_MAX) {
             memcpy(_qos1ReplyCopy, slot, n);
             _qos1ReplyLen = n;
@@ -814,8 +831,7 @@ bool MqttFsmClient::buildPublish_(const char* topic, const uint8_t* payload, uin
             _qos1ReplyDupSent = false;
             _qos1ReplySentMs = millis();
         } else {
-            // Кадр не влезает в копию QoS1 — всё равно в очереди как Ctrl в духе QoS0, без подтверждения.
-            logger.log(LogModule::MqttFsmClient, "QoS1 reply copy skipped len=%u\n", (unsigned)n);
+            logger.log(LogModule::MqttFsmClient, "QoS1 copy skipped len=%u\n", (unsigned)n);
         }
     }
     return true;
@@ -829,7 +845,7 @@ bool MqttFsmClient::publishPrintedMeasured(const char* topic, JsonPrintEncodeFn 
     if (qos > 1) return false;
 
     const OutClass cls = control ? OutClass::Ctrl : OutClass::Tele;
-    if (cls == OutClass::Ctrl && qos == 1 && _qos1ReplyActive) return false;
+    if (qos == 1 && _qos1ReplyActive) return false;
 
     const uint16_t topicLen = (uint16_t)strnlen(topic, TOPIC_MAX);
     if (topicLen == 0 || topicLen >= TOPIC_MAX) return false;
@@ -851,8 +867,9 @@ bool MqttFsmClient::publishPrintedMeasured(const char* topic, JsonPrintEncodeFn 
         return false;
     }
 
-    // Несхлопываемые Full/Catalog: сначала кодировать тело вне слота, чтобы сбой кодирования не попортил кадр.
-    const bool sticky = (teleKind == TeleKind::Full || teleKind == TeleKind::Catalog);
+    // Несхлопываемые Full/Catalog/Pack: сначала кодировать тело вне слота.
+    const bool sticky =
+        (teleKind == TeleKind::Full || teleKind == TeleKind::Catalog || teleKind == TeleKind::Pack);
     uint8_t bodyScratch[NetTiming::MQTT_CIPSEND_MAX];
     uint8_t* bodyDst = (coalesce && sticky) ? bodyScratch : (slot + hdrMax);
     const size_t bodyCap = (coalesce && sticky) ? sizeof(bodyScratch) : (size_t)(cap - hdrMax);
@@ -913,7 +930,7 @@ bool MqttFsmClient::publishPrintedMeasured(const char* topic, JsonPrintEncodeFn 
         }
     }
 
-    if (cls == OutClass::Ctrl && qos == 1) {
+    if (qos == 1) {
         if (total <= NetTiming::MQTT_REPLY_QOS1_COPY_MAX) {
             memcpy(_qos1ReplyCopy, slot, (size_t)total);
             _qos1ReplyLen = (uint16_t)total;
@@ -921,6 +938,8 @@ bool MqttFsmClient::publishPrintedMeasured(const char* topic, JsonPrintEncodeFn 
             _qos1ReplyActive = true;
             _qos1ReplyDupSent = false;
             _qos1ReplySentMs = millis();
+        } else {
+            logger.log(LogModule::MqttFsmClient, "QoS1 copy skipped len=%u\n", (unsigned)total);
         }
     }
     return true;

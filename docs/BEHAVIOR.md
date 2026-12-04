@@ -158,7 +158,7 @@ flowchart TD
 | Генератор / нагрузка / график MQTT | ступеньки ≥0,1 В | 2 тика с Δ≥0,10 В — slew (20 В/с вниз, 10 В/с вверх) |
 | Шум / ШИМ стенда | <0,1 В | не проходит deadband |
 
-Цепочка: `voltage = raw × adc_voltage_coeff` (завод 0,0055). За тик — 32 сырых чтения, медиана из 5, EMA evidence (α=0,50), затем deadband → commit (fast-track ≥0,5 В за 1 тик, иначе 2 тика при ≥0,10 В) → slew. Опрос 200 мс, в простое 400 мс. MQTT status и UART-лог — шаг 0,10 В (`STATUS_VOLTAGE_EPS` / `LOG_BAND_V`). АЦП работает на 2.5 дБ (делитель 1:15 даёт до ~1,0 В, а 0 дБ на C3 достоверен лишь до ~0,95 В); `adc_voltage_coeff` калибруется в шкале 2.5 дБ.
+Цепочка: `voltage = raw × adc_voltage_coeff` (завод 0,0055). За тик — 32 сырых чтения, медиана из 5, EMA evidence (α=0,50), затем deadband → commit (fast-track ≥0,5 В за 1 тик, иначе 2 тика при ≥0,10 В) → slew. Опрос 200 мс, в простое 400 мс. Панель MQTT `/state` — край при Δ≥0,1 В (`StateEdge::VOLTAGE_EPS_V`); кольцо `/telemetry` — те же 0,1 В и coalesce `Telemetry::COALESCE_MS`; UART-лог — `Adc::LOG_BAND_V` (0,10 В). АЦП работает на 2.5 дБ (делитель 1:15 даёт до ~1,0 В, а 0 дБ на C3 достоверен лишь до ~0,95 В); `adc_voltage_coeff` калибруется в шкале 2.5 дБ.
 
 Температура: сначала MATCH по ROM из слотов конфига (датчик жив, если отвечает READ SCRATCHPAD с верным CRC); незанятые слоты и ROM, которые не ответили — SEARCH на шине. Повторная привязка, если датчиков нет или шина молчит несколько циклов. Опрос раз в 5 с, в простое раз в 15 с. В журнал — первая оценка и каждое отклонение не меньше 0,5 °C.
 
@@ -210,13 +210,13 @@ Live ON (`POST /runtime`, MQTT `set`, шаги `THERMOSTAT_ON` / `BATTERY_SAVER_
 
 Топики, retain и размеры кадров — в [modules/mqtt.md](modules/mqtt.md). Здесь только решения.
 
-Команды: `run`, `stop`, `list`, `programs`, `status`, `seq`, `set`, `set_time`, `hwmap`, `trigmap`, `reboot`. `programs`, `hwmap` и `trigmap` читаются без учёта регистра и публикуют только свой топик (`programs`, `hwMap`, `trigMap`). Имена `set`: `thermostat`, `battery_saver`, `input`, `trigger`, `temp_trigger`, `wifi_ap`. `reboot` — debug: после ack `202` зовёт `core.reboot()` без финального reply.
+Команды: `run`, `stop`, `prglist`, `status`, `seq`, `set`, `set_time`, `hwmap`, `trigmap`, `telemetry`, `reboot`. Имена `cmd` byte-exact (без алиасов `list`/`programs`). Каталог (`prglist`/`hwmap`/`trigmap`) — только fat `/reply`; хэши в retained `/meta`. `telemetry` тянет кольцо на `/telemetry` (`after` опционален). Имена `set`: `thermostat`, `battery_saver`, `input`, `trigger`, `temp_trigger`, `wifi_ap`. `reboot` — debug: после ack `202` зовёт `core.reboot()` без финального reply.
 
 Негодный `run` отвечает 422. `set` thermostat/battery_saver с `enabled:true` при неполном конфиге (`!ready`) — тоже 422. Код 404 бывает только у `set` на отсутствующий вход или триггер. Код 409 прошивка не шлёт. `stop` отвечает 200, даже если программа не выполняется. Слишком большой payload `/cmd` отбрасывается без ответа. При обрыве живой сессии публикуется retained `online=false`, затем MQTT DISCONNECT, а команды ещё во входной очереди получают 500.
 
-Рождение сессии пытается отправить все три хэша каталога. Неудачная публикация рождение не останавливает. Пропуск неизменного хэша — только в установившемся режиме. Затем полный retained `state`, и когда этот снимок ушёл из очереди — retained `online=true`. Публикации устройства идут с QoS 0. QoS 1 — у LWT, подписки и `/reply`.
+Рождение: retained `/meta` (proto 2, `prgList`/`hwMap`/`trigMap`) → полный retained `/state` → `online=true`. Неудачный meta/state рождение не останавливает. `/state` — панель (реле/входы/напряжение/двигатель/температуры/программа/runtime); ошибки — `/faults` без `msg`. State и meta — QoS 0. QoS 1 — LWT, subscribe, `/reply`, packs `/faults` и `/telemetry` (один in-flight на всех).
 
-Очередь передачи глубиной 3. Новый полный кадр заменяет неотправленный полный кадр или дельту. Каталог ничего не заменяет. Телеметрия не занимает слот, пока в очереди есть командный кадр, и оставляет один слот команде. Поле `seq` в ответе опускается, пока из очереди ещё ничего не уходило. Тела `hwmap`, `trigmap` и списка хэш каталога не обновляют: хэш пишет только публикация самого хэша.
+Очередь передачи глубиной 3. Новый полный state заменяет неотправленный full/delta. Pack/fat-reply ничего не заменяют. Поле `seq` в ответе опускается, пока из очереди ещё ничего не уходило. Кольцо telemetry offline: ping-pong RAM + epoch spill на LittleFS при якоре времени; без sync — только RAM; отрез по `after` на команде, не по PUBACK.
 
 `mqtt.loop()` на READY не вызывается после слива эпохи голоса или SMS и на время тяжёлой синхронизации часов. Первый `CIPSTART` ждёт, пока синхронизация времени после загрузки устоится. Лёгкая проба часов может идти рядом с живым сокетом, но новый `CIPSTART` и `CIPSEND` при этом не стартуют.
 

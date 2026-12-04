@@ -80,7 +80,7 @@ flowchart TD
 Дополнение:
 - Для рантайм-исполнения программ — компактные шаги `CompiledStep`. Строка действия в рантайме не хранится; текст SMS лежит в фиксированном `message[]`.
 - Эндпоинт `/bootstrap` — один buffered JSON (inventory + `live`).
-- MQTT: топики `online`/`state`/`programs`/`hwMap`/`trigMap`/`cmd`/`reply`; payload статуса ≤1024; кадр ≤ `MQTT_CIPSEND_MAX` (1600), слот `TX_MAX` 3072. Birth: каталоги → full retained `state` → `online=true`. Период = full retain; край = delta. Норматив — `docs/modules/mqtt.md`.
+- MQTT: топики `online`/`meta`/`state`/`telemetry`/`faults`/`cmd`/`reply` (+ debug `cfg`/`prg`); panel `state` ≤1024; кадр ≤ `MQTT_CIPSEND_MAX` (1600), слот `TX_MAX` 3072. Birth: meta (хэши внутри) → full retained `state` → `online=true`. State QoS0; faults/telemetry packs QoS1 shared one-in-flight. Норматив — `docs/modules/mqtt.md`.
 
 ## 3.0) Контракт MQTT (топики, сообщения, доставка)
 MQTT чувствителен к стабильности цикла (SIM800 + SoftAP).
@@ -88,15 +88,15 @@ MQTT чувствителен к стабильности цикла (SIM800 + S
 Фиксируем контракт:
 - **Идентификация устройства только по топику**: никаких `deviceId`/`unitId` в payload.
 - **Топики**: пользователь задаёт только `BaseConfig.mqtt.topic_prefix`; суффиксы фиксированы:
-  `/online`, `/state`, `/programs`, `/hwMap`, `/trigMap`, `/cmd`, `/reply`.
+  `/online`, `/meta`, `/state`, `/telemetry`, `/faults`, `/cmd`, `/reply` (debug: `/cfg`, `/prg`).
 - **Delivery по умолчанию**:
   - LWT `false` на `{prefix}/online`: QoS1 + retained
-  - Birth: три retained-хэша каталогов → full retained `state` → один `online=true` (без keepalive-повтора)
-  - Период/`status`: full retained `state`; край ~250 мс: delta без retain; каталоги retain = 8 hex (см. `docs/modules/mqtt.md`)
+  - Birth: retained `/meta` (`proto`:2, хэши `prgList`/`hwMap`/`trigMap`) → full retained `state` → один `online=true` (без keepalive-повтора)
+  - Период/`status`: full retained `state`; край 500 мс (`MQTT_EDGE_STATUS_GAP_MS`): delta без retain; смена хэша → republish whole `/meta` (см. `docs/modules/mqtt.md`)
   - Кадр ≤ `MQTT_CIPSEND_MAX` (1600)
 - **Anti-hang**: чтение/запись режутся `MqttFsmClient::Budgets`. Локальное время encode+stage (~10 мс) только логируется.
   SIM800: send-epoch до `SEND OK`. `mqtt.loop()` на READY крутится и во время CIPSEND, кроме эпохи голоса/SMS после слива и тяжёлой синхронизации часов (см. [`modules/gsm.md`](modules/gsm.md)).
-  MQTT outbound: Ctrl/Tele (`TX_Q_DEPTH=3`). Новый полный кадр заменяет неотправленный полный или дельту; каталог ничего не заменяет; телеметрия оставляет слот команде. Атомарный CIPSEND. RX overflow → reconnect.
+  MQTT outbound: Ctrl/state/telemetry (`TX_Q_DEPTH=3`). Новый полный кадр заменяет неотправленный полный или дельту; pack/fat-reply ничего не заменяют; telemetry pull оставляет слот команде. Атомарный CIPSEND. RX overflow → reconnect.
 
 ### Долгие операции и watchdog/cooperate
 Любые потенциально долгие операции (flash, большие сериализации, loop’ы по файлам):
@@ -155,7 +155,7 @@ MQTT чувствителен к стабильности цикла (SIM800 + S
 ### Журнал SSE: политика обратного давления
 - При активной UI-сессии возможен log-storm (GSM churn + transport polling).
 - Политика: **лучше дропать логи через мягкую очередь SSE**, чем блокировать loop.
-  Встроенного token-bucket throttle в `Logger` нет. Та же строка всегда печатается на UART1 TX (IO7).
+  Встроенного token-bucket throttle в `Logger` нет. Та же строка всегда печатается на UART1 TX (IO6).
 
 ## 3.4) Порог решения: замена сетевого стека
 

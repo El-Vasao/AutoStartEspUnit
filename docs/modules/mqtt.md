@@ -18,6 +18,7 @@ MQTT-публикация статуса и подписка на команды
 - парсинг команд: `include/mqtt/MqttCommandParser.h`, `src/mqtt/MqttCommandParser.cpp`
 - JSON статуса: `src/mqtt/MqttStatusBuilder.cpp`
 - каталог: `src/mqtt/HwMapJson.cpp`
+- кольцо телеметрии: `include/mqtt/TeleStore.h`, `src/mqtt/TeleStore.cpp`
 - лимиты cmd/reply: `MqttCmd::*` в `Constants.h`
 
 ## Контракт
@@ -26,22 +27,34 @@ MQTT-публикация статуса и подписка на команды
 - В payload **нет** `deviceId`/`unitId`.
 - Один device = один `mqtt.topic_prefix`.
 - Устройство: `cleanSession=true` (команды офлайн не копятся и не заводят машину после появления связи).
+- QoS2 нет. Кадр ≤ `MQTT_CIPSEND_MAX`.
+
+### Embedded constraints
+1. Static budgets — no `malloc` on telemetry ingest; capacities in `Telemetry::*` (`Constants.h`; alias `Tele::`).
+2. Pipeline: ingest (fast) → persist (deferred FS) → transmit (best-effort MQTT). Ingest never waits on LittleFS/CIPSEND.
+3. RAM = cache, flash = durability, MQTT = delivery; losses counted via `dropped` / logs.
+4. Wear-aware flash: batched segments; partial spill ≤1 / 30 min (except full/reboot); NVS epoch seed ≤1/h.
+5. RAM timestamps = uptime; flash/wire = epoch via `TimeAnchor`.
+6. One shared QoS1 in-flight (`faults` > `telemetry` pack > not `state`). State stays QoS0.
+7. Fail-soft: FS/MQTT fail → counter + continue; do not block birth/`online`.
 
 ### Топики (из `mqtt.topic_prefix`)
 
 | Суффикс | Топик | Назначение |
 |---------|-------|------------|
 | `/online` | `{prefix}/online` | Presence: retained `true` / `false` (LWT `false` QoS1) |
-| `/state` | `{prefix}/state` | JSON телеметрия: full retained (birth/период/`status`); delta без retain (край) |
-| `/programs` | `{prefix}/programs` | Retained слот = 8 hex FNV сырых файлов программ; тело по `list` или `programs` с `retain=false` |
-| `/hwMap` | `{prefix}/hwMap` | Retained слот = 8 hex FNV объекта карты; тело по `hwmap` с `retain=false` |
-| `/trigMap` | `{prefix}/trigMap` | Retained слот = 8 hex FNV объекта триггеров; тело по `trigmap` с `retain=false` |
+| `/meta` | `{prefix}/meta` | Retained `{fw,proto,prgList,hwMap,trigMap}` — first on birth; хэши 8 hex, см. ниже |
+| `/state` | `{prefix}/state` | Панель UI: full retained (birth/period/`status`); delta no retain |
+| `/telemetry` | `{prefix}/telemetry` | Кольцо событий для графиков: packs QoS1, **no retain** (только по `cmd=telemetry`) |
+| `/faults` | `{prefix}/faults` | Хронология ошибок QoS1 `{events:[{t,code,active}]}` (no `msg`); no retain |
 | `/cmd` | `{prefix}/cmd` | Команды → device (subscribe QoS1, не retained) |
-| `/reply` | `{prefix}/reply` | Тонкие ответы ← device (publish QoS1) |
+| `/reply` | `{prefix}/reply` | Тонкие и «жирные» ответы ← device (publish QoS1) |
 | `/cfg` | `{prefix}/cfg` | **только `debug` build**: чанки base JSON ← device (`retain=false`) |
 | `/prg` | `{prefix}/prg` | **только `debug` build**: чанки программы ← device (`retain=false`) |
 
-При смене префикса — пустой retain на старых `online`/`state`/`programs`/`hwMap`/`trigMap` (и `/cfg`/`/prg` в debug).
+Отдельных топиков-каталогов (`programs`, `hwMap`, `trigMap`) и legacy `/tele`/`/err` **нет**.
+
+При смене префикса — пустой retain на старых `online`/`meta`/`state`/`telemetry`/`faults` (и `/cfg`/`/prg` в debug). Legacy-слоты старых имён **не** tombstone.
 
 **Offline = нет команд:** клиент шлёт `/cmd` только при `online=true`.
 
@@ -58,55 +71,78 @@ MQTT-публикация статуса и подписка на команды
 
 После SUBACK, по одному кадру с ожиданием опустошения TX-очереди:
 
-1. Три retained-хэша: `programs` → `hwMap` → `trigMap`. Новая сессия помечает все три грязными, поэтому все три пытаются уйти; неудачная публикация рождение не останавливает. Пропуск неизменного хэша — только в установившемся режиме. Большие каталоги при подключении не шлём.
+1. Retained `/meta` `{fw,proto:2,prgList,hwMap,trigMap}` (`Telemetry::MQTT_PROTO_VERSION`).
 2. Полный retained `state` (`full:true`).
 3. Только после ухода полного снимка из очереди — `online=true`.
-4. Steady: край и период; при смене хэша — только retained-хэш этого топика.
+
+Неудачная публикация meta/state рождение не останавливает (fail-soft). Отдельной фазы «три хэша каталога» и drain tele/err **нет**.
+
+Steady: край и период `state`; при смене любого хэша — повторная публикация **целого** retained `/meta`; packs `/faults`; `/telemetry` только по pull.
+
+### `/meta` (хэши каталога)
+
+Retained JSON:
+
+```json
+{"fw":"1.2.3","proto":2,"prgList":"99faf373","hwMap":"77157f10","trigMap":"a9c50032"}
+```
+
+- `prgList` — 8 hex FNV сырых файлов программ (`config.programsRev()`).
+- `hwMap` — FNV байт объекта карты (реле, входы, датчики).
+- `trigMap` — FNV байт объекта триггеров (вход и температура).
+- Нуль байт ввода FNV → `811c9dc5`. Пустой retain на meta не слать.
+
+Любая смена хэша в живой сессии → один retain meta со всеми тремя полями (не отдельные топики).
 
 ### Единый `/reply`
 
 - **Ingress**: parse + место в FIFO → ack `202` или reject. Retained на `/cmd` игнорируется. Если входящий QoS>0 и PUBACK не встал в очередь — команда не исполняется.
-- **Финал**: тонкий `{id,code}`; у `status` ещё `seq`. У `seq` поле `seq` есть, только если из очереди уже что-то ушло; иначе его нет, а `statusSeq` равен 0. Жирных тел в reply нет.
+- **Финал**: тонкий `{id,code}`; у `status` ещё `seq`. У `seq` поле `seq` есть, только если из очереди уже что-то ушло; иначе его нет, а `statusSeq` равен 0.
+- **Каталог** (`prglist` / `hwmap` / `trigmap`): один QoS1 кадр `{id,code:200,prgList|hwMap|trigMap:…}` ≤ `JsonBytes::Mqtt::FAT_REPLY_JSON_MAX` (1500). Не влезло — **422** тонким reply, retain meta не трогает.
 - **Кольцо id (16)** только для `run`/`stop`/`set`/`set_time`: резерв на ingress до enqueue. Повтор in-flight → `202`; после финала → сохранённый `code`. Чистится при обрыве сессии. Debug-ops (`cfg`/`prg`/`modem_reboot`) **вне** кольца.
-- Исходящий reply QoS1: одна копия ≤128 B, таймаут 5 с, один DUP, затем слот свободен.
+- Shared QoS1 slot (reply / faults / telemetry): one in-flight, PUBACK timeout 5 s, one DUP, then free.
 
 ### Очереди
 - Inbound FIFO `INBOUND_DEPTH=8`.
 - Pending reply `PENDING_REPLY_DEPTH=4`.
-- Tele: новый полный кадр заменяет неотправленный полный или дельту. Каталог ничего не заменяет. Delta сливается только с Delta. Телеметрия не берёт слот, пока в очереди есть командный кадр, и оставляет один слот команде.
+- State: новый полный кадр заменяет неотправленный полный или дельту. Pack/fat-reply ничего не заменяют. Telemetry pull не берёт слот, пока в очереди есть командный кадр, и оставляет один слот команде.
 - Период не сдвигается краем.
 
-### Доставка `/state`
+### Доставка `/state` (панель)
 
-- **Период / birth / `cmd=status`**: полный снимок, `full:true`, `retain=true`, даже если байты те же.
-- **Край** (`MQTT_EDGE_STATUS_GAP_MS` ≈ 250 мс): частичный JSON `full:false`, `retain=false` — только `seq` и изменившиеся ключи. Пропуск ключа = «не менялось»; `false`/`0`/`null` — значения. На стопе в дельте `program.current:null`.
-- Повод края: реле, входы, двигатель; программа (старт/стоп/`current`/`last`); режим, термостат, защита АКБ, включение триггеров; напряжение ≥ 0.5 В; температура ≥ 1 °C; новая недоставленная ошибка (`err`).
+- `seq`, `uptime`, `mode`, `time`, `io` (`voltage`, `engine`, `inputs`, `relays`, `temps` с `t`/`ok`), `csq`, `program`, `runtime`. **Faults не в state** — только `/faults`.
+- **Период / birth / `cmd=status`**: полный снимок, `full:true`, `retain=true`, QoS0.
+- **Край** (`NetTiming::MQTT_EDGE_STATUS_GAP_MS` = 500 мс): частичный JSON `full:false`, `retain=false`.
+- Пороги сенсоров на краю: `StateEdge::VOLTAGE_EPS_V` (0,1 В), `StateEdge::TEMP_EPS_C` (0,5 °C). Реле, входы, `engine` — на любое изменение. Также край: программа, режим, термостат, защита АКБ, триггеры.
 - CSQ, heap, тик `epoch` и один только `timerRemaining` край не вызывают.
-- `seq` с 1 на сессию; +1 при первой постановке кадра в очередь; замена неотправленного кадра сохраняет тот же `seq`. База для diff — снимок после dequeue (SEND path). Полный слот дельта не затирает.
-- `sid` и `rev` в `state` нет: хэши живут в своих топиках.
+- `seq` с 1 на сессию; +1 при первой постановке кадра в очередь; замена неотправленного кадра сохраняет тот же `seq`.
 
-### Каталог (хэш + тело)
+### `/telemetry` (кольцо)
 
-- Retained payload на `programs` / `hwMap` / `trigMap` — ровно 8 hex-символов (свой FNV на топик). Пустой payload не слать (стирает retain). Нуль байт ввода → `811c9dc5`.
-- `programs` — FNV сырых файлов программ.
-- `hwMap` — FNV байт объекта карты (реле, входы, датчики).
-- `trigMap` — FNV байт объекта триггеров (вход и температура).
-- Смена хэша в живой сессии обновляет только retained-хэш этого топика.
-- `list` и `programs` (без учёта регистра) → только массив `[{id,name},…]` в `programs` с `retain=false`, reply `{id,code:200}` (или `422` если не влезло).
-- `hwmap` (без учёта регистра, в том числе `hwMap`) → только объект карты в `hwMap` с `retain=false`, reply `{id,code:200}`.
-- `trigmap` (без учёта регистра, в том числе `trigMap`) → только объект триггеров в `trigMap` с `retain=false`, reply `{id,code:200}`.
-- Если кадр не влез в `MQTT_CIPSEND_MAX` — `422`. Тело команды retained-хэш не обновляет: хэш пишет только публикация самого хэша. Код 409 прошивка не шлёт.
+- Ingest в RAM (`Telemetry::RAM_CAP` ping-pong) → spill на LittleFS (`/tele/s*`) по правилам wear; без sync — только RAM FIFO.
+- Пороги записи в кольцо: `Telemetry::VOLTAGE_EPS_V`, `Telemetry::TEMP_EPS_C`, coalesce `Telemetry::COALESCE_MS`; `engine` / `inputs` / `relays` — на изменение (без EPS).
+- Pack на `/telemetry`: `{dropped?,samples:[{t:epoch,v|eng|t1|t2|t3|inputs|relays}]}`, QoS1, **no retain**. Только после `cmd=telemetry` (+ опционально `"after":epoch`).
+- На команде: `discardThrough(after)` — отрез кольца по `after`, не по PUBACK. PUBACK лишь снимает in-flight pack; повтор pull шлёт следующий pack.
+- Retained last-known gauge **нет**; графики только из кольца.
+
+### `/faults`
+
+- `{events:[{t:epoch,code,active}]}` — **no `msg`** (client localizes by code).
+- QoS1; `markDelivered` on PUBACK. Out of `/state`.
 
 ### Команды (`/cmd`)
+
+Имена `cmd` **byte-exact** (нижний регистр, без алиасов вроде `list`/`programs`/`hwMap`).
 
 ```json
 {"id":"7f3a0123456789ab","cmd":"run","program":2}
 {"id":"7f3a0123456789ab","cmd":"stop"}
-{"id":"7f3a0123456789ab","cmd":"list"}
+{"id":"7f3a0123456789ab","cmd":"prglist"}
 {"id":"7f3a0123456789ab","cmd":"status"}
 {"id":"7f3a0123456789ab","cmd":"seq"}
 {"id":"7f3a0123456789ab","cmd":"hwmap"}
 {"id":"7f3a0123456789ab","cmd":"trigmap"}
+{"id":"7f3a0123456789ab","cmd":"telemetry","after":1710000000}
 {"id":"7f3a0123456789ab","cmd":"set","name":"thermostat","enabled":true}
 {"id":"t1","cmd":"set_time","epoch":1710000000}
 {"id":"dbg1","cmd":"reboot"}
@@ -115,7 +151,8 @@ MQTT-публикация статуса и подписка на команды
 | Поле | Правило |
 |------|---------|
 | `id` | 1..16, `A-Za-z0-9_-` (телефон: 16 hex) |
-| `cmd` | `run` \| `stop` \| `list` \| `programs` \| `status` \| `seq` \| `set` \| `set_time` \| `hwmap` \| `trigmap` \| `reboot`. `programs`, `hwmap` и `trigmap` без учёта регистра; каждая публикует только свой топик |
+| `cmd` | `run` \| `stop` \| `prglist` \| `status` \| `seq` \| `set` \| `set_time` \| `hwmap` \| `trigmap` \| `telemetry` \| `reboot` |
+| `telemetry.after` | epoch; опционально; `0` = с начала доступного кольца |
 | `set.name` | `thermostat` \| `battery_saver` \| `input` \| `trigger` \| `temp_trigger` \| `wifi_ap` |
 
 | code | Смысл |
@@ -124,12 +161,14 @@ MQTT-публикация статуса и подписка на команды
 | **200** | Успешный финал |
 | **400** | parse / args |
 | **404** | `set` на отсутствующий вход или триггер |
-| **422** | негодный `run`, rejected (`wifi_ap`, thermostat/battery_saver ON при `!*Allowed`), каталог не влез |
+| **422** | негодный `run`, rejected (`wifi_ap`, thermostat/battery_saver ON при `!*Allowed`), каталог/reply не влез |
 | **500** | авария `run`; команда ещё во входной очереди в момент обрыва сессии |
 | **503** | inbound полна / кольцо id исчерпано / status не встал |
 
 - `status` — новый full retained `state`, reply `{id,code:200,seq}` (seq этого кадра).
 - `seq` — **ничего не публикует** в `state`. Reply `{id,code:200}` и поле `seq`, только если из очереди уже что-то ушло. Иначе поля `seq` нет.
+- `prglist` / `hwmap` / `trigmap` — тело только в fat `/reply`; топики каталогов не публикуются.
+- `telemetry` — финал `200`, packs на `/telemetry` пока есть события после `after`.
 - `reboot` — после `202` вызывает `core.reboot()` (мгновенный hard-restart ESP). Финального `200` нет — устройство уже перезагружается. Не путать с `modem_reboot`.
 
 ### Debug MQTT (`python build.py debug`, `-DAUTOSTART_MQTT_DEBUG`)
@@ -174,25 +213,24 @@ MQTT-публикация статуса и подписка на команды
 
 ### Снимок `state`
 
-Корень full: `full:true`, `seq`, `uptime`, `mode`, `time` (`epoch`,`synced`,`stale`,`tz`), `io` (`voltage`,`engine`,`inputs`,`relays`,`temps` с `t`/`ok`), `csq` (число 0..31 / 99), `program`, `runtime`, `err` (omit если пуст).
+Корень full: `full:true`, `seq`, `uptime`, `mode`, `time` (`epoch`,`synced`,`stale`,`tz`), `io` (`voltage`,`engine`,`inputs`,`relays`,`temps` с `t`/`ok`), `csq` (число 0..31 / 99), `program`, `runtime`. Ошибок в JSON **нет**.
 
 `runtime`: `thermostat`, `thermostatAllowed`, `batterySaver`, `batterySaverAllowed`, `inputTriggersById`, `tempTriggersById`.  
 `*Allowed` = device `ready` (конфиг функции полон). Решение о возможности включения принимает **только устройство**; клиентские проверки не заменяют gate. `set`…`enabled:true` при `*Allowed==false` → **422**. OFF всегда 200 (если порт есть).
 
-`err` в **full** (`birth` / period / `cmd=status`): кольцо истории (в т.ч. уже delivered и `active:false`), чтобы после `run`→500 клиент всё ещё видел причину. В **edge**-дельте — только ещё недоставленные; `markDelivered` после SEND без изменений.
-
 Дельта: `full:false`, `seq` + изменившиеся ключи.
 
-Лимит тела 1024 байт. При oversized: failsafe обрезает `err` до active, затем снимает `err` целиком (birth не клинит).
+Лимит тела `JsonBytes::Mqtt::STATUS_PAYLOAD_MAX_BYTES` (1024). При oversized birth/period может урезать поля (failsafe в builder); online не блокируется.
 
 ### Телефон (контракт приложения)
 
-Подписка: `online`, `state`, `programs`, `hwMap`, `trigMap`, `reply`. Пишет только в `cmd`. Свой постоянный `clientId` на установку, `cleanSession=false`.
+Подписка: `online`, `meta`, `state`, `telemetry`, `faults`, `reply`. Пишет только в `cmd`. Свой постоянный `clientId` на установку, `cleanSession=false`.
 
 - Пока `online` не `true` — снимок не живой; команд нет.
-- При подписке сразу рисует retained-кадр и параллельно один раз шлёт `seq` (не дожидаясь ответа для первого кадра на экране). Ответ равен `seq` в этом кадре — дельт после него не было, полный `status` не нужен. Не равен — один `status`.
+- При подписке сразу рисует retained `meta`+`state` и параллельно один раз шлёт `seq` (не дожидаясь ответа для первого кадра на экране). Ответ равен `seq` в этом кадре — дельт после него не было, полный `status` не нужен. Не равен — один `status`.
 - `full:true` подменяет базу. `full:false` вклеивает ключи только если номер ровно следующий; дыра у уже открытого телефона — тоже один `status`. Уже открытый телефон видит реле сразу и `seq` заново не спрашивает.
-- Хэш `programs` / `hwMap` / `trigMap` совпал с кэшем — тело не качает. Не совпал `programs` — один `list` или `programs`. Не совпал `hwMap` — один `hwmap`. Не совпал `trigMap` — один `trigmap`. Разошлись оба — сначала `hwmap`, после его финала `trigmap`. Тело читает из пришедшего сообщения. Ответ команды — только её топик.
+- Хэш `prgList` / `hwMap` / `trigMap` из `meta` совпал с кэшем — тело не качает. Иначе один `prglist` / `hwmap` / `trigmap`; тело только из fat `/reply`. Разошлись `hwMap` и `trigMap` — сначала `hwmap`, после финала `trigmap`.
+- Графики: `telemetry` с `after` последнего принятого `t`; packs читать с `/telemetry`.
 - `run`/`stop`/`set` через `online=false` сами не повторять.
 
 ### Транспорт (SIM800)
@@ -205,4 +243,4 @@ MQTT-публикация статуса и подписка на команды
 Полный каскад модема не делит IP с MQTT TCP. Слив: `online=false` + DISCONNECT + CIPCLOSE, затем синхронизация, затем переподключение. См. прежние заметки в `gsm.md` / `TimeSync`.
 
 ### Не входит
-QoS2, TLS на SIM800, очередь сессий команд в прошивке. Тело cfg/prg по MQTT — только в `debug` build (см. выше).
+QoS2, TLS на SIM800, очередь сессий команд в прошивке. Тело cfg/prg по MQTT — только в `debug` build (см. выше). Legacy proto 1 (`/tele`, `/err`, отдельные catalog-topics, slim state без сенсоров) — не поддерживается.

@@ -338,6 +338,7 @@ void Core::update() {
 
 void Core::reboot() {
     logger.log(LogModule::Core, "reboot...\n");
+    getMQTT().prepareRebootSpill();
     // Не yield()/delay() здесь: ранний reboot после укороченного begin() ломает __yield().
     coreHardRestartNow();
 }

@@ -27,3 +27,22 @@
 Если плата ушла в `setup_ap` / `emergency_ap` (например после `cfg reset` + reboot с `setup_required=true`) — **остановить прогон** и запросить вмешательство человека. Восстановление SoftAP делает оператор.
 
 Контракт: [modules/mqtt.md](../modules/mqtt.md). Чеклист функций на стенде: [TESTING.md](../TESTING.md).
+
+## Topic split (домен 16)
+
+Автотесты в CarEmu: `pytest -m topics` (`tests/test_16_topics.py`).
+
+| ID | Проверка |
+|----|----------|
+| 16.1 | Retained `/meta` `{fw,proto:2,prgList,hwMap,trigMap}` |
+| 16.2 | Full `/state` с панелью `io`, без faults в JSON |
+| 16.3 | VBAT край → delta `/state` `io.voltage` (`StateEdge`) |
+| 16.4 | Engine → delta `/state` + событие кольца `/telemetry` |
+| 16.5 | Temp → delta `/state` + кольцо `t1`… |
+| 16.6 | `/faults` pack без `msg` |
+| 16.7 | Relay по-прежнему delta `/state` |
+| 16.8 | Birth: meta → full state → online |
+| 16.9 | Каталог: `prglist`/`hwmap`/`trigmap` → fat `/reply`; хэши только в `/meta` |
+| 16.10 | `telemetry`+`after` → packs QoS1 на `/telemetry`, no retain |
+
+Нужна прошивка с `Telemetry::MQTT_PROTO_VERSION` (alias `Tele::`) **2**. UART лога стенда: **IO6** (см. [HARDWARE.md](../HARDWARE.md)).

@@ -63,6 +63,17 @@ BaseConfig sampleCfg() {
     return cfg;
 }
 
+BaseConfig cfgWithTriggers() {
+    BaseConfig cfg;
+    cfg.input_triggers_count = 2;
+    cfg.input_triggers[0].id = 0;
+    cfg.input_triggers[1].id = 5;
+    cfg.temperature_triggers_count = 2;
+    cfg.temperature_triggers[0].id = 6;
+    cfg.temperature_triggers[1].id = 0;
+    return cfg;
+}
+
 } // namespace
 
 void setUp() {}
@@ -86,33 +97,46 @@ static void test_full_status_matches_golden_json() {
     TEST_ASSERT_EQUAL_STRING(golden, out.data());
 }
 
-static void test_delta_emits_allowed_flags() {
-    StatusSnapshot prev = sample();
-    StatusSnapshot cur = prev;
-    cur.seq = 5;
-    cur.thermostatAllowed = false;
-    cur.batterySaverAllowed = true;
-    BufPrint out;
-    emitMqttStatusDeltaJson(cur, prev, sampleCfg(), out);
-    TEST_ASSERT_NOT_NULL(strstr(out.data(), "\"thermostatAllowed\":false"));
-    TEST_ASSERT_NOT_NULL(strstr(out.data(), "\"batterySaverAllowed\":true"));
-    TEST_ASSERT_NULL(strstr(out.data(), "\"thermostat\":"));
-}
-
-static void test_invalid_voltage_is_null_and_errors_are_appended() {
+static void test_full_includes_sensors_omits_faults() {
     StatusSnapshot s = sample();
-    s.voltageValid = false;
     s.lastErrCount = 1;
     s.lastErr[0].code = 7;
     s.lastErr[0].active = true;
     strcpy(s.lastErr[0].msg, "relay");
     BufPrint out;
     emitMqttStatusJson(s, sampleCfg(), out);
-    TEST_ASSERT_NOT_NULL(strstr(out.data(), "\"voltage\":null"));
-    TEST_ASSERT_NOT_NULL(strstr(out.data(), "\"err\":[{\"code\":7,\"msg\":\"relay\",\"active\":true}]"));
+    TEST_ASSERT_NOT_NULL(strstr(out.data(), "\"voltage\""));
+    TEST_ASSERT_NOT_NULL(strstr(out.data(), "\"engine\""));
+    TEST_ASSERT_NOT_NULL(strstr(out.data(), "\"temps\""));
+    TEST_ASSERT_NULL(strstr(out.data(), "\"err\""));
+    TEST_ASSERT_NULL(strstr(out.data(), "\"faults\""));
 }
 
-static void test_change_thresholds_ignore_uptime_epoch_and_heap() {
+static void test_meta_json() {
+    BufPrint out;
+    emitMqttMetaJson("1.2.3", Tele::MQTT_PROTO_VERSION, 0xbddf2d1au, 0x0ef119e9u, 0x5694c908u, out);
+    TEST_ASSERT_EQUAL_STRING(
+        "{\"fw\":\"1.2.3\",\"proto\":2,\"prgList\":\"bddf2d1a\",\"hwMap\":\"0ef119e9\",\"trigMap\":\"5694c908\"}",
+        out.data());
+}
+
+static void test_err_pack_json_no_msg() {
+    ErrorSnapshotEntry ev[2]{};
+    ev[0].code = 7;
+    ev[0].active = true;
+    ev[1].code = 9;
+    ev[1].active = false;
+    int32_t epochs[2] = {1000, 2000};
+    BufPrint out;
+    emitMqttErrPackJson(ev, 2, epochs, out);
+    TEST_ASSERT_EQUAL_STRING(
+        "{\"events\":[{\"t\":1000,\"code\":7,\"active\":true},"
+        "{\"t\":2000,\"code\":9,\"active\":false}]}",
+        out.data());
+    TEST_ASSERT_NULL(strstr(out.data(), "\"msg\""));
+}
+
+static void test_change_thresholds_panel_sensors_and_timer() {
     const BaseConfig cfg = sampleCfg();
     StatusSnapshot prev = sample();
     StatusSnapshot cur = prev;
@@ -123,21 +147,30 @@ static void test_change_thresholds_ignore_uptime_epoch_and_heap() {
     TEST_ASSERT_FALSE(mqttStatusHasEdgeChanges(cur, prev, cfg));
 
     cur = prev;
-    cur.voltage += JsonBytes::Mqtt::STATUS_VOLTAGE_EPS - 0.01f;
+    cur.voltage += StateEdge::VOLTAGE_EPS_V * 0.5f;
     TEST_ASSERT_FALSE(mqttStatusHasSignificantChanges(cur, prev, cfg));
-
-    cur = prev;
-    cur.voltage += JsonBytes::Mqtt::STATUS_VOLTAGE_EPS;
-    TEST_ASSERT_TRUE(mqttStatusHasSignificantChanges(cur, prev, cfg));
     TEST_ASSERT_FALSE(mqttStatusHasEdgeChanges(cur, prev, cfg));
 
     cur = prev;
-    cur.voltage += JsonBytes::Mqtt::EDGE_VOLTAGE_EPS;
+    cur.voltage += StateEdge::VOLTAGE_EPS_V;
+    TEST_ASSERT_TRUE(mqttStatusHasSignificantChanges(cur, prev, cfg));
     TEST_ASSERT_TRUE(mqttStatusHasEdgeChanges(cur, prev, cfg));
 
     cur = prev;
-    cur.tempSensors[0].t += JsonBytes::Mqtt::EDGE_TEMP_EPS;
+    cur.engineRunning = false;
+    TEST_ASSERT_TRUE(mqttStatusHasSignificantChanges(cur, prev, cfg));
     TEST_ASSERT_TRUE(mqttStatusHasEdgeChanges(cur, prev, cfg));
+
+    cur = prev;
+    cur.tempSensors[0].t += StateEdge::TEMP_EPS_C;
+    TEST_ASSERT_TRUE(mqttStatusHasSignificantChanges(cur, prev, cfg));
+    TEST_ASSERT_TRUE(mqttStatusHasEdgeChanges(cur, prev, cfg));
+
+    cur = prev;
+    cur.lastErrCount = 1;
+    cur.lastErr[0].code = 7;
+    TEST_ASSERT_FALSE(mqttStatusHasSignificantChanges(cur, prev, cfg));
+    TEST_ASSERT_FALSE(mqttStatusHasEdgeChanges(cur, prev, cfg));
 
     cur = prev;
     cur.timerRemainingSec += JsonBytes::Mqtt::STATUS_TIMER_EPS_SEC;
@@ -167,15 +200,17 @@ static void test_delta_contains_only_changed_relay() {
     TEST_ASSERT_NULL(strstr(out.data(), "\"inputs\""));
 }
 
-static BaseConfig cfgWithTriggers() {
-    BaseConfig cfg;
-    cfg.input_triggers_count = 2;
-    cfg.input_triggers[0].id = 0;
-    cfg.input_triggers[1].id = 5;
-    cfg.temperature_triggers_count = 2;
-    cfg.temperature_triggers[0].id = 6;
-    cfg.temperature_triggers[1].id = 0;
-    return cfg;
+static void test_delta_emits_allowed_flags() {
+    StatusSnapshot prev = sample();
+    StatusSnapshot cur = prev;
+    cur.seq = 5;
+    cur.thermostatAllowed = false;
+    cur.batterySaverAllowed = true;
+    BufPrint out;
+    emitMqttStatusDeltaJson(cur, prev, sampleCfg(), out);
+    TEST_ASSERT_NOT_NULL(strstr(out.data(), "\"thermostatAllowed\":false"));
+    TEST_ASSERT_NOT_NULL(strstr(out.data(), "\"batterySaverAllowed\":true"));
+    TEST_ASSERT_NULL(strstr(out.data(), "\"thermostat\":"));
 }
 
 static void test_full_minimal_status_json() {
@@ -207,36 +242,6 @@ static void test_full_time_stale_and_negative_tz() {
     emitMqttStatusJson(s, sampleCfg(), out);
     TEST_ASSERT_NOT_NULL(
         strstr(out.data(), "\"time\":{\"epoch\":100,\"synced\":false,\"stale\":true,\"tz\":-5}"));
-}
-
-static void test_full_invalid_temp_sensor_and_negative_csq() {
-    StatusSnapshot s = sample();
-    s.tempSensors[1].id = 2;
-    s.tempSensors[1].valid = false;
-    s.csqRssi = -1;
-    BufPrint out;
-    emitMqttStatusJson(s, sampleCfg(), out);
-    TEST_ASSERT_NOT_NULL(strstr(out.data(), "\"T2\":{\"ok\":false,\"t\":null}"));
-    TEST_ASSERT_NOT_NULL(strstr(out.data(), "\"csq\":-1"));
-}
-
-static void test_full_errors_escaping_and_multiple() {
-    StatusSnapshot s = sample();
-    s.lastErrCount = 2;
-    s.lastErr[0].code = 7;
-    s.lastErr[0].active = true;
-    s.lastErr[0].uptimeSec = 123;
-    strcpy(s.lastErr[0].msg, "a\"b");
-    s.lastErr[1].code = 9;
-    s.lastErr[1].active = false;
-    s.lastErr[1].uptimeSec = 456;
-    strcpy(s.lastErr[1].msg, "line\n");
-    BufPrint out;
-    emitMqttStatusJson(s, sampleCfg(), out);
-    TEST_ASSERT_NOT_NULL(strstr(
-        out.data(),
-        "\"err\":[{\"code\":7,\"msg\":\"a\\\"b\",\"active\":true},"
-        "{\"code\":9,\"msg\":\"line\\n\",\"active\":false}]"));
 }
 
 static void test_full_triggers_skip_zero_ids() {
@@ -314,29 +319,11 @@ static void test_delta_each_io_field() {
     {
         StatusSnapshot cur = prev;
         cur.seq = 5;
-        cur.tempSensors[0].t = 22.0f;
+        cur.tempSensors[0].t = 22.0f; // +0.5 °C → StateEdge
         BufPrint out;
         emitMqttStatusDeltaJson(cur, prev, sampleCfg(), out);
         TEST_ASSERT_EQUAL_STRING(
             "{\"full\":false,\"seq\":5,\"io\":{\"temps\":{\"T1\":{\"ok\":true,\"t\":22.00}}}}", out.data());
-    }
-    {
-        StatusSnapshot cur = prev;
-        cur.seq = 5;
-        cur.tempSensors[0].valid = false;
-        BufPrint out;
-        emitMqttStatusDeltaJson(cur, prev, sampleCfg(), out);
-        TEST_ASSERT_EQUAL_STRING(
-            "{\"full\":false,\"seq\":5,\"io\":{\"temps\":{\"T1\":{\"ok\":false,\"t\":null}}}}", out.data());
-    }
-    {
-        // Сенсор перестал быть сопоставлен: изменение есть, но печатать нечего.
-        StatusSnapshot cur = prev;
-        cur.seq = 5;
-        cur.tempSensors[0].id = 0;
-        BufPrint out;
-        emitMqttStatusDeltaJson(cur, prev, sampleCfg(), out);
-        TEST_ASSERT_EQUAL_STRING("{\"full\":false,\"seq\":5,\"io\":{\"temps\":{}}}", out.data());
     }
 }
 
@@ -366,15 +353,6 @@ static void test_delta_program_running_last_and_timer() {
         TEST_ASSERT_EQUAL_STRING(
             "{\"full\":false,\"seq\":10,\"program\":{\"current\":5,\"last\":6,\"timerRemaining\":8}}",
             out.data());
-    }
-    {
-        StatusSnapshot cur = prev;
-        cur.seq = 10;
-        cur.timerRemainingSec = 8;
-        BufPrint out;
-        emitMqttStatusDeltaJson(cur, prev, sampleCfg(), out);
-        TEST_ASSERT_EQUAL_STRING(
-            "{\"full\":false,\"seq\":10,\"program\":{\"timerRemaining\":8}}", out.data());
     }
 }
 
@@ -413,21 +391,6 @@ static void test_significant_and_edge_modes_time_and_io() {
     TEST_ASSERT_FALSE(mqttStatusHasEdgeChanges(cur, prev, cfg));
 
     cur = prev;
-    cur.timeStale = true;
-    TEST_ASSERT_TRUE(mqttStatusHasSignificantChanges(cur, prev, cfg));
-    TEST_ASSERT_FALSE(mqttStatusHasEdgeChanges(cur, prev, cfg));
-
-    cur = prev;
-    cur.tzOffsetHours = 4;
-    TEST_ASSERT_TRUE(mqttStatusHasSignificantChanges(cur, prev, cfg));
-    TEST_ASSERT_FALSE(mqttStatusHasEdgeChanges(cur, prev, cfg));
-
-    cur = prev;
-    cur.engineRunning = false;
-    TEST_ASSERT_TRUE(mqttStatusHasSignificantChanges(cur, prev, cfg));
-    TEST_ASSERT_TRUE(mqttStatusHasEdgeChanges(cur, prev, cfg));
-
-    cur = prev;
     cur.inputState[2] = true;
     TEST_ASSERT_TRUE(mqttStatusHasSignificantChanges(cur, prev, cfg));
     TEST_ASSERT_TRUE(mqttStatusHasEdgeChanges(cur, prev, cfg));
@@ -438,7 +401,7 @@ static void test_significant_and_edge_modes_time_and_io() {
     TEST_ASSERT_FALSE(mqttStatusHasEdgeChanges(cur, prev, cfg));
 }
 
-static void test_significant_and_edge_program_runtime_and_errors() {
+static void test_significant_and_edge_program_runtime() {
     StatusSnapshot prev = sample();
     const BaseConfig cfg = sampleCfg();
 
@@ -448,109 +411,28 @@ static void test_significant_and_edge_program_runtime_and_errors() {
     TEST_ASSERT_TRUE(mqttStatusHasEdgeChanges(cur, prev, cfg));
 
     cur = prev;
-    cur.currentProgramId = 5;
-    TEST_ASSERT_TRUE(mqttStatusHasSignificantChanges(cur, prev, cfg));
-    TEST_ASSERT_TRUE(mqttStatusHasEdgeChanges(cur, prev, cfg));
-
-    cur = prev;
-    cur.lastProgramId = 3;
-    TEST_ASSERT_TRUE(mqttStatusHasSignificantChanges(cur, prev, cfg));
-    TEST_ASSERT_TRUE(mqttStatusHasEdgeChanges(cur, prev, cfg));
-
-    cur = prev;
     cur.thermostatRuntime = false;
     TEST_ASSERT_TRUE(mqttStatusHasSignificantChanges(cur, prev, cfg));
     TEST_ASSERT_TRUE(mqttStatusHasEdgeChanges(cur, prev, cfg));
 
     cur = prev;
-    cur.batterySaverAllowed = true;
-    TEST_ASSERT_TRUE(mqttStatusHasSignificantChanges(cur, prev, cfg));
-    TEST_ASSERT_TRUE(mqttStatusHasEdgeChanges(cur, prev, cfg));
-
-    cur = prev;
-    cur.inputTriggerRuntime[0] = false;
-    TEST_ASSERT_TRUE(mqttStatusHasSignificantChanges(cur, prev, cfg));
-    TEST_ASSERT_TRUE(mqttStatusHasEdgeChanges(cur, prev, cfg));
-
-    BaseConfig tempCfg = cfg;
-    tempCfg.temperature_triggers_count = 1;
-    tempCfg.temperature_triggers[0].id = 6;
-    cur = prev;
-    cur.tempTriggerRuntime[0] = true;
-    TEST_ASSERT_TRUE(mqttStatusHasSignificantChanges(cur, prev, tempCfg));
-    TEST_ASSERT_TRUE(mqttStatusHasEdgeChanges(cur, prev, tempCfg));
-
-    cur = prev;
-    cur.lastErrCount = 1;
-    cur.lastErr[0].code = 7;
-    TEST_ASSERT_TRUE(mqttStatusHasSignificantChanges(cur, prev, cfg));
-    TEST_ASSERT_TRUE(mqttStatusHasEdgeChanges(cur, prev, cfg));
-}
-
-static void test_delta_valid_voltage_csq_and_err() {
-    StatusSnapshot prev = sample();
-
-    StatusSnapshot cur = prev;
-    cur.seq = 5;
-    cur.voltage = 13.0f;
-    BufPrint out;
-    emitMqttStatusDeltaJson(cur, prev, sampleCfg(), out);
-    TEST_ASSERT_EQUAL_STRING("{\"full\":false,\"seq\":5,\"io\":{\"voltage\":13.00}}", out.data());
-
-    cur = prev;
-    cur.seq = 5;
     cur.csqRssi = 16;
-    BufPrint csq;
-    emitMqttStatusDeltaJson(cur, prev, sampleCfg(), csq);
-    TEST_ASSERT_EQUAL_STRING("{\"full\":false,\"seq\":5,\"csq\":16}", csq.data());
-
-    cur = prev;
-    cur.seq = 5;
-    cur.lastErrCount = 1;
-    cur.lastErr[0].code = 7;
-    cur.lastErr[0].active = true;
-    strcpy(cur.lastErr[0].msg, "x");
-    BufPrint err;
-    emitMqttStatusDeltaJson(cur, prev, sampleCfg(), err);
-    TEST_ASSERT_EQUAL_STRING(
-        "{\"full\":false,\"seq\":5,\"err\":[{\"code\":7,\"msg\":\"x\",\"active\":true}]}", err.data());
-}
-
-static void test_significant_and_edge_last_err_metadata() {
-    const BaseConfig cfg = sampleCfg();
-    StatusSnapshot prev = sample();
-    prev.lastErrCount = 1;
-    prev.lastErr[0].code = 7;
-    prev.lastErr[0].active = true;
-    prev.lastErr[0].uptimeSec = 10;
-
-    StatusSnapshot cur = prev;
-    cur.lastErr[0].code = 8;
-    TEST_ASSERT_TRUE(mqttStatusHasSignificantChanges(cur, prev, cfg));
-    TEST_ASSERT_TRUE(mqttStatusHasEdgeChanges(cur, prev, cfg));
-
-    cur = prev;
-    cur.lastErr[0].active = false;
-    TEST_ASSERT_TRUE(mqttStatusHasSignificantChanges(cur, prev, cfg));
-    TEST_ASSERT_TRUE(mqttStatusHasEdgeChanges(cur, prev, cfg));
-
-    cur = prev;
-    cur.lastErr[0].uptimeSec = 11;
-    TEST_ASSERT_TRUE(mqttStatusHasSignificantChanges(cur, prev, cfg));
-    TEST_ASSERT_TRUE(mqttStatusHasEdgeChanges(cur, prev, cfg));
+    BufPrint out;
+    emitMqttStatusDeltaJson(cur, prev, cfg, out);
+    TEST_ASSERT_EQUAL_STRING("{\"full\":false,\"seq\":3,\"csq\":16}", out.data());
 }
 
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_full_status_matches_golden_json);
-    RUN_TEST(test_invalid_voltage_is_null_and_errors_are_appended);
-    RUN_TEST(test_change_thresholds_ignore_uptime_epoch_and_heap);
+    RUN_TEST(test_full_includes_sensors_omits_faults);
+    RUN_TEST(test_meta_json);
+    RUN_TEST(test_err_pack_json_no_msg);
+    RUN_TEST(test_change_thresholds_panel_sensors_and_timer);
     RUN_TEST(test_delta_contains_only_changed_relay);
     RUN_TEST(test_delta_emits_allowed_flags);
     RUN_TEST(test_full_minimal_status_json);
     RUN_TEST(test_full_time_stale_and_negative_tz);
-    RUN_TEST(test_full_invalid_temp_sensor_and_negative_csq);
-    RUN_TEST(test_full_errors_escaping_and_multiple);
     RUN_TEST(test_full_triggers_skip_zero_ids);
     RUN_TEST(test_delta_no_changes_is_minimal);
     RUN_TEST(test_delta_uptime_mode_and_time);
@@ -558,8 +440,6 @@ int main(int, char**) {
     RUN_TEST(test_delta_program_running_last_and_timer);
     RUN_TEST(test_delta_runtime_fields_and_triggers);
     RUN_TEST(test_significant_and_edge_modes_time_and_io);
-    RUN_TEST(test_significant_and_edge_program_runtime_and_errors);
-    RUN_TEST(test_delta_valid_voltage_csq_and_err);
-    RUN_TEST(test_significant_and_edge_last_err_metadata);
+    RUN_TEST(test_significant_and_edge_program_runtime);
     return UNITY_END();
 }

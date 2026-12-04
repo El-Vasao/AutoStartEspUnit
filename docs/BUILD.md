@@ -27,10 +27,10 @@ python build.py debug -u      # -DAUTOSTART_MQTT_DEBUG: cfg/prg chunks, modem_re
 python build.py fs            # UI из трёх gzip → LittleFS uploadfs
 python build.py release --no-ota
 python build.py -c            # очистка
-python build.py -m            # монитор (порт загрузки; журнал — UART1/IO7)
+python build.py -m            # монитор (порт загрузки; журнал — UART1/IO6)
 ```
 
-**Production = `release`.** Сборка `debug` ставит `FIRMWARE_BUILD_TYPE "debug"` и бинарь `autostart-<ver>-debug.bin`; на устройстве доступны MQTT-команды cfg/prg/modem_reboot (см. [`docs/modules/mqtt.md`](modules/mqtt.md)). Runtime-флага в конфиге нет — только макрос компиляции. Старый SERIAL_DEBUG на UART0 не возвращается (логи на UART1/IO7).
+**Production = `release`.** Сборка `debug` ставит `FIRMWARE_BUILD_TYPE "debug"` и бинарь `autostart-<ver>-debug.bin`; на устройстве доступны MQTT-команды cfg/prg/modem_reboot (см. [`docs/modules/mqtt.md`](modules/mqtt.md)). Runtime-флага в конфиге нет — только макрос компиляции. Старый SERIAL_DEBUG на UART0 не возвращается (логи на UART1/IO6).
 
 Что делает скрипт:
 
@@ -82,4 +82,4 @@ python -m platformio device monitor
 
 - Разделы: [`partitions.csv`](../partitions.csv)
 - Пины и запуск: [`HARDWARE.md`](HARDWARE.md)
-- Модуль: XH-C3F (см. [`HARDWARE.md`](HARDWARE.md)); журнал: UART1 TX на IO7 (+ SSE); UART0 только SIM800
+- Модуль: XH-C3F (см. [`HARDWARE.md`](HARDWARE.md)); журнал: UART1 TX на IO6 (+ SSE); UART0 только SIM800

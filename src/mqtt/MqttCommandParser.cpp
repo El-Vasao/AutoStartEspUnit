@@ -99,6 +99,7 @@ enum class Key : uint8_t {
     Ref,
     Enabled,
     Epoch,
+    After,
     Op,
     Bytes,
     Crc,
@@ -117,6 +118,7 @@ Key keyFrom(const char* k) {
     if (strcmp(k, "ref") == 0) return Key::Ref;
     if (strcmp(k, "enabled") == 0) return Key::Enabled;
     if (strcmp(k, "epoch") == 0) return Key::Epoch;
+    if (strcmp(k, "after") == 0) return Key::After;
     if (strcmp(k, "op") == 0) return Key::Op;
     if (strcmp(k, "bytes") == 0) return Key::Bytes;
     if (strcmp(k, "crc") == 0) return Key::Crc;
@@ -150,26 +152,18 @@ MqttDebugOp debugOpFrom(const char* o) {
     return MqttDebugOp::None;
 }
 
-bool eqIgnoreAscii(const char* a, const char* b) {
-    if (!a || !b) return false;
-    while (*a && *b) {
-        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return false;
-        ++a;
-        ++b;
-    }
-    return *a == *b;
-}
-
 MqttCommandKind cmdFrom(const char* c) {
+    // Byte-exact lower-case command names (no aliases).
     if (strcmp(c, "run") == 0) return MqttCommandKind::Run;
     if (strcmp(c, "stop") == 0) return MqttCommandKind::Stop;
-    if (strcmp(c, "list") == 0 || eqIgnoreAscii(c, "programs")) return MqttCommandKind::List;
+    if (strcmp(c, "prglist") == 0) return MqttCommandKind::List;
     if (strcmp(c, "status") == 0) return MqttCommandKind::Status;
     if (strcmp(c, "seq") == 0) return MqttCommandKind::Seq;
     if (strcmp(c, "set") == 0) return MqttCommandKind::Set;
     if (strcmp(c, "set_time") == 0) return MqttCommandKind::SetTime;
-    if (eqIgnoreAscii(c, "hwmap")) return MqttCommandKind::HwMap;
-    if (eqIgnoreAscii(c, "trigmap")) return MqttCommandKind::TrigMap;
+    if (strcmp(c, "hwmap") == 0) return MqttCommandKind::HwMap;
+    if (strcmp(c, "trigmap") == 0) return MqttCommandKind::TrigMap;
+    if (strcmp(c, "telemetry") == 0) return MqttCommandKind::Telemetry;
     if (strcmp(c, "reboot") == 0) return MqttCommandKind::Reboot;
     if (strcmp(c, "cfg") == 0) return MqttCommandKind::Cfg;
     if (strcmp(c, "prg") == 0) return MqttCommandKind::Prg;
@@ -324,6 +318,13 @@ bool parseMqttCommandJson(const char* json, MqttCommand& out) {
                 if (end && *end == '\0') {
                     out.epoch = static_cast<uint32_t>(n);
                     out.hasEpoch = true;
+                }
+            } else if (key == Key::After) {
+                char* end = nullptr;
+                long n = strtol(nbuf, &end, 10);
+                if (end && *end == '\0') {
+                    out.after = static_cast<int32_t>(n);
+                    out.hasAfter = true;
                 }
             } else if (key == Key::Enabled) {
                 bool b = false;

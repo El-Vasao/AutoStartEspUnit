@@ -26,8 +26,9 @@ public:
     /// Приоритет исходящих: управление (сеанс/присутствие/ответы) против телеметрии (state/каталог).
     enum class OutClass : uint8_t { Ctrl, Tele };
 
-    /// Вид слота Tele: схлопывается только Delta с Delta. Full/Catalog не схлопываются.
-    enum class TeleKind : uint8_t { None, Delta, Full, Catalog };
+    /// Вид слота Tele: схлопывается только Delta с Delta. Full/Catalog/Pack не схлопываются.
+    /// Pack = `/tele` или `/err` QoS1 (shared one-in-flight with Ctrl reply).
+    enum class TeleKind : uint8_t { None, Delta, Full, Catalog, Pack };
 
     struct Config {
         const char* host{nullptr};
@@ -100,8 +101,16 @@ public:
     bool hasOutbound() const { return _txQCount != 0; }
     /// Истина, если любой Ctrl (ответ/PING/online/…) в очереди или ещё отправляется.
     bool hasCtrlOutbound() const;
-    /// Истина, пока ответ QoS1 ждёт PUBACK (или DUP/таймаут слота).
+    /// Истина, пока любой QoS1 (reply / tele / err) ждёт PUBACK (или DUP/таймаут слота).
     bool qos1ReplyPending() const { return _qos1ReplyActive; }
+
+    /// Колбэк завершения QoS1: acked=true на PUBACK, false на timeout/abort.
+    using Qos1CompleteCb = void (*)(void* ctx, uint16_t packetId, bool acked);
+    void setQos1CompleteCallback(Qos1CompleteCb cb, void* ctx) {
+        _qos1DoneCb = cb;
+        _qos1DoneCtx = ctx;
+    }
+    uint16_t qos1PacketId() const { return _qos1ReplyPacketId; }
     /// Истина, пока несхлопываемый Full Tele в очереди или ещё отправляется.
     bool hasFullTeleOutbound() const;
 
@@ -140,6 +149,8 @@ private:
     void* _pubCbCtx{nullptr};
     TeleDequeuedCb _teleDequeuedCb{nullptr};
     void* _teleDequeuedCtx{nullptr};
+    Qos1CompleteCb _qos1DoneCb{nullptr};
+    void* _qos1DoneCtx{nullptr};
 
     // Таймеры
     uint32_t _tcpConnectStartMs{0};
@@ -196,6 +207,7 @@ private:
     void setError_(const char* reason);
     void clearTxQueue_();
     void clearQos1Reply_();
+    void finishQos1_(bool acked);
     void tickQos1Reply_(uint32_t now);
     uint16_t allocPacketId_();
     bool queueHasRoom_() const { return _txQCount < TX_Q_DEPTH; }

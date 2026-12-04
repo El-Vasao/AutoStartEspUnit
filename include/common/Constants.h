@@ -146,16 +146,46 @@ namespace TextBytes {
 /// Фиксированные суффиксы топиков MQTT под `mqtt.topic_prefix` (пользователь их не задаёт).
 namespace MqttTopics {
     constexpr const char* ONLINE = "online";
+    constexpr const char* META = "meta";
     constexpr const char* STATE = "state";
-    constexpr const char* PROGRAMS = "programs";
-    constexpr const char* HW_MAP = "hwMap";
-    constexpr const char* TRIG_MAP = "trigMap";
+    constexpr const char* TELEMETRY = "telemetry";
+    constexpr const char* FAULTS = "faults";
     constexpr const char* CMD = "cmd";
     constexpr const char* REPLY = "reply";
     /// Только при AUTOSTART_MQTT_DEBUG: downlink чанков base config / program.
     constexpr const char* CFG = "cfg";
     constexpr const char* PRG = "prg";
 }
+
+/// Panel edge thresholds for `/state` deltas (relays/inputs/engine always edge on change).
+namespace StateEdge {
+    constexpr float VOLTAGE_EPS_V = 0.1f;
+    constexpr float TEMP_EPS_C = 0.5f;
+}
+
+/// Telemetry ring (`/telemetry`): event log for charts, pull via `cmd=telemetry`.
+namespace Telemetry {
+    constexpr uint16_t RAM_CAP = 512;           ///< slots per ping-pong bank
+    constexpr uint8_t RAM_BANKS = 2;
+    constexpr uint8_t FLASH_SEGMENTS_MAX = 24;  ///< circular LittleFS segments
+    constexpr uint32_t SPILL_MIN_INTERVAL_MS = 30UL * 60UL * 1000UL;
+    constexpr uint32_t NVS_SEED_MIN_INTERVAL_MS = 60UL * 60UL * 1000UL;
+    constexpr uint8_t PACK_EVENTS_MIN = 5;
+    constexpr uint8_t PACK_EVENTS_MAX = 15;
+    constexpr uint8_t MQTT_PROTO_VERSION = 2;   ///< `/meta` proto field
+
+    constexpr float VOLTAGE_EPS_V = 0.1f;
+    constexpr float TEMP_EPS_C = 0.5f;
+    constexpr uint32_t COALESCE_MS = 500;
+
+    constexpr const char* FLASH_DIR = "/tele";
+    constexpr const char* FLASH_SEG_PREFIX = "/tele/s";
+    constexpr uint16_t FLASH_MAGIC = 0x5445; ///< 'TE'
+    constexpr uint8_t FLASH_VERSION = 1;
+}
+
+/// Compatibility alias while call sites move to Telemetry::.
+namespace Tele = Telemetry;
 
 namespace MqttDebugLimits {
     constexpr size_t PUT_MAX = 6144;           ///< max raw bytes for cfg/prg upload buffer
@@ -453,14 +483,8 @@ namespace JsonBytes {
         constexpr size_t TRIGMAP_TOPIC_JSON_MAX = 1200;
         /// Короткий ответ `{id,code[,seq]}`.
         constexpr size_t THIN_REPLY_JSON_MAX = 96;
-        /// Шаг MQTT status / график: 0,1 В (согласован с Adc::COMMIT_V / LOG_BAND_V).
-        constexpr float STATUS_VOLTAGE_EPS = 0.10f;
-        /// Изменение температуры меньше этого не считается значимым для периодической выборки.
-        constexpr float STATUS_TEMP_EPS = 0.1f;
-        /// Публикация по фронту: напряжение должно сдвинуться хотя бы на столько.
-        constexpr float EDGE_VOLTAGE_EPS = 0.5f;
-        /// Публикация по фронту: температура должна сдвинуться хотя бы на столько.
-        constexpr float EDGE_TEMP_EPS = 1.0f;
+        /// Ответ с телом каталога (`prgList` / `hwMap` / `trigMap`) в `/reply`.
+        constexpr size_t FAT_REPLY_JSON_MAX = 1500;
         /// Изменение freeHeap меньше этого не считается значимым и не попадает в дельту.
         constexpr uint32_t STATUS_HEAP_EPS = 2048;
         /// Изменение timerRemaining (сек) меньше этого не считается значимым (если не сменился флаг running).
@@ -507,8 +531,8 @@ namespace NetTiming {
     constexpr uint32_t MQTT_SUBACK_TIMEOUT_MS = 8000;
     /// Бюджет настенного времени на кодирование и постановку в очередь одной публикации статуса (мс).
     constexpr uint32_t MQTT_PUBLISH_BUDGET_MS = 10;
-    /// Минимальный зазор между дельтами `/status` по фронту (программа, реле, входы, …).
-    constexpr uint32_t MQTT_EDGE_STATUS_GAP_MS = 250;
+    /// Минимальный зазор между дельтами `/state` по фронту (программа, реле, входы, датчики, …).
+    constexpr uint32_t MQTT_EDGE_STATUS_GAP_MS = 500;
     /// Настенный таймер TCP-connect MqttFsmClient (поверх Sim800Tcp CONNECT_TIMEOUT_MS).
     constexpr uint32_t MQTT_TCP_CONNECT_TIMEOUT_MS = 45000;
 
@@ -518,10 +542,12 @@ namespace NetTiming {
     constexpr uint16_t MQTT_CIPSEND_MAX = 1600;
     static_assert(JsonBytes::Mqtt::PROGRAMS_TOPIC_JSON_MAX + TextBytes::Mqtt::TOPIC <= MQTT_CIPSEND_MAX,
                   "programs topic body + topic must fit one CIPSEND");
-    /// Ответ QoS1: ждать PUBACK, затем один DUP, затем освободить слот.
+    /// QoS1 (reply / tele / err): ждать PUBACK, затем один DUP, затем освободить слот.
     constexpr uint32_t MQTT_REPLY_PUBACK_TIMEOUT_MS = 5000;
-    /// Буфер копии одного незавершённого короткого ответа QoS1 (это не слот очереди TX).
-    constexpr uint16_t MQTT_REPLY_QOS1_COPY_MAX = 128;
+    /// Копия одного незавершённого QoS1-кадра (reply тонкий ≤128; tele/err pack до ~CIPSEND).
+    constexpr uint16_t MQTT_REPLY_QOS1_COPY_MAX = 1400;
+    static_assert(MQTT_REPLY_QOS1_COPY_MAX <= MQTT_CIPSEND_MAX,
+                  "QoS1 copy must fit one CIPSEND");
     /// Глубина исходящей очереди MqttFsmClient (резерв Ctrl + Tele + кадр в полёте).
     constexpr uint8_t MQTT_TX_Q_DEPTH = 3;
     /// Буфер сборки RX (неполный кадр).

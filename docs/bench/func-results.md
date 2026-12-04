@@ -65,7 +65,7 @@ Helpers: `cfg_put_bytes` raw≈120 B; `wait_reply` skips 202; settle after commi
 
 | Case | Result | Notes |
 |------|--------|-------|
-| seq / list / hwmap / trigmap | pass | 200 |
+| seq / prglist / hwmap / trigmap | pass | 200 |
 | preempt `run 1` → `run 2` | pass | handoff; old id **500**, new **200** |
 | stop mid-run | pass | stop at step 3/8 → `allOff`, relays false; run id **500** |
 

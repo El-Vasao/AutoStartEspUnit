@@ -15,6 +15,7 @@ enum class MqttCommandKind : uint8_t {
     SetTime,
     HwMap,
     TrigMap,
+    Telemetry,
     Reboot,
     Cfg,
     Prg,
@@ -65,6 +66,8 @@ struct MqttCommand {
     bool hasEnabled{false};
     uint32_t epoch{0};
     bool hasEpoch{false};
+    int32_t after{0};
+    bool hasAfter{false};
 
     MqttDebugOp debugOp{MqttDebugOp::None};
     uint32_t debugBytes{0};
@@ -96,13 +99,14 @@ inline const char* mqttCmdKindStr(MqttCommandKind k) {
     switch (k) {
         case MqttCommandKind::Run: return "run";
         case MqttCommandKind::Stop: return "stop";
-        case MqttCommandKind::List: return "list";
+        case MqttCommandKind::List: return "prglist";
         case MqttCommandKind::Status: return "status";
         case MqttCommandKind::Seq: return "seq";
         case MqttCommandKind::Set: return "set";
         case MqttCommandKind::SetTime: return "set_time";
         case MqttCommandKind::HwMap: return "hwmap";
         case MqttCommandKind::TrigMap: return "trigmap";
+        case MqttCommandKind::Telemetry: return "telemetry";
         case MqttCommandKind::Reboot: return "reboot";
         case MqttCommandKind::Cfg: return "cfg";
         case MqttCommandKind::Prg: return "prg";

@@ -118,9 +118,27 @@ MqttClient::MqttClient(Client& client)
 }
 
 bool MqttClient::publishStatus(bool) { return MqttClientTestProbe::statusOk; }
-bool MqttClient::publishProgramsBody_() { return MqttClientTestProbe::programsBodyOk; }
-bool MqttClient::publishHwMapBody_() { return MqttClientTestProbe::hwMapBodyOk; }
-bool MqttClient::publishTrigMapBody_() { return MqttClientTestProbe::trigMapBodyOk; }
+
+void MqttClient::syncTeleAnchor_() {}
+
+bool MqttClient::publishCatalogReply_(PendingKind kind, const char* id) {
+    bool bodyOk = false;
+    switch (kind) {
+        case PendingKind::List:
+            bodyOk = MqttClientTestProbe::programsBodyOk;
+            break;
+        case PendingKind::HwMap:
+            bodyOk = MqttClientTestProbe::hwMapBodyOk;
+            break;
+        case PendingKind::TrigMap:
+            bodyOk = MqttClientTestProbe::trigMapBodyOk;
+            break;
+        default:
+            return publishThinReply_(id, MqttCmd::CODE_OK);
+    }
+    // Native stub: fat catalog body is not encoded; thin reply mirrors success/422.
+    return publishThinReply_(id, bodyOk ? MqttCmd::CODE_OK : MqttCmd::CODE_UNPROCESSABLE);
+}
 
 void MqttClient::disconnect() {
     // Зеркало MqttClient.Core: повторный слив не кладёт второй online=false.

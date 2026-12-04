@@ -729,7 +729,7 @@ static void test_stage_reply_queue_and_flush() {
 
 static void test_dispatch_maps_and_status() {
     clearTx();
-    ingest("{\"id\":\"l1\",\"cmd\":\"list\"}");
+    ingest("{\"id\":\"l1\",\"cmd\":\"prglist\"}");
     TEST_ASSERT_TRUE(txHas(thin("l1", MqttCmd::CODE_ACCEPTED).c_str()));
     ackReply();
     clearTx();
@@ -771,7 +771,7 @@ static void test_dispatch_maps_and_status() {
     MqttClientTestAccess::setStatusSeq(*g_mqtt, true, 5);
 
     clearTx();
-    ingest("{\"id\":\"l2\",\"cmd\":\"list\"}");
+    ingest("{\"id\":\"l2\",\"cmd\":\"prglist\"}");
     ackReply();
     clearTx();
     dispatch();

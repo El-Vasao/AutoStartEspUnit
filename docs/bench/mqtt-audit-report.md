@@ -1,5 +1,7 @@
 # MQTT protocol audit report (car-server)
 
+> **Исторический снимок (proto 1):** отчёт ниже — аудит контракта до split panel/telemetry (`/tele`, `/err`, отдельные catalog-topics). Норматив сейчас — `docs/modules/mqtt.md` (proto **2**).
+
 Date: 2026-11-24. Prefix `car/emulator`, broker `m5.wqtt.ru:10162`.  
 Repo tip at audit: AutoStartEspUnit `FIRMWARE_VERSION_STR` **1.0.30** (`Version.h`; board already flashed, not re-flashed).  
 Captures: `tools/bench/audit-captures/session-S{1..4}.jsonl`.  

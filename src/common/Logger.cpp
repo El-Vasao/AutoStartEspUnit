@@ -31,8 +31,8 @@ TaskHandle_t s_loopTask = nullptr;
 portMUX_TYPE s_ringMux = portMUX_INITIALIZER_UNLOCKED;
 bool s_logUartReady = false;
 
-// RX обязателен для uart_set_pin на C3; GPIO6 в проекте не занят.
-constexpr int kLogRxDummy = 6;
+// RX обязателен для uart_set_pin на C3; GPIO7 свободен (TX журнала — Pin::LOG_TX / IO6).
+constexpr int kLogRxDummy = 7;
 constexpr uart_port_t kLogUart = UART_NUM_1;
 
 bool isrContext() { return xPortInIsrContext(); }

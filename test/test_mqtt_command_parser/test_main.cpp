@@ -18,8 +18,9 @@ void test_parse_stop_list_status() {
     TEST_ASSERT_TRUE(parseMqttCommandJson("{\"id\":\"a\",\"cmd\":\"stop\"}", cmd));
     TEST_ASSERT_EQUAL((int)MqttCommandKind::Stop, (int)cmd.kind);
 
-    TEST_ASSERT_TRUE(parseMqttCommandJson("{\"id\":\"b\",\"cmd\":\"list\"}", cmd));
+    TEST_ASSERT_TRUE(parseMqttCommandJson("{\"id\":\"b\",\"cmd\":\"prglist\"}", cmd));
     TEST_ASSERT_EQUAL((int)MqttCommandKind::List, (int)cmd.kind);
+    TEST_ASSERT_EQUAL_STRING("prglist", mqttCmdKindStr(cmd.kind));
 
     TEST_ASSERT_TRUE(parseMqttCommandJson("{\"id\":\"c\",\"cmd\":\"status\"}", cmd));
     TEST_ASSERT_EQUAL((int)MqttCommandKind::Status, (int)cmd.kind);
@@ -36,29 +37,24 @@ void test_parse_stop_list_status() {
     TEST_ASSERT_EQUAL((int)MqttCommandKind::TrigMap, (int)cmd.kind);
     TEST_ASSERT_EQUAL_STRING("trigmap", mqttCmdKindStr(cmd.kind));
 
-    TEST_ASSERT_TRUE(parseMqttCommandJson("{\"id\":\"p1\",\"cmd\":\"programs\"}", cmd));
-    TEST_ASSERT_EQUAL((int)MqttCommandKind::List, (int)cmd.kind);
+    TEST_ASSERT_TRUE(parseMqttCommandJson("{\"id\":\"m1\",\"cmd\":\"telemetry\",\"after\":42}", cmd));
+    TEST_ASSERT_EQUAL((int)MqttCommandKind::Telemetry, (int)cmd.kind);
+    TEST_ASSERT_TRUE(cmd.hasAfter);
+    TEST_ASSERT_EQUAL_INT32(42, cmd.after);
+    TEST_ASSERT_EQUAL_STRING("telemetry", mqttCmdKindStr(cmd.kind));
 }
 
-void test_catalog_cmds_ignore_case() {
+void test_catalog_cmds_byte_exact() {
     MqttCommand cmd;
-    TEST_ASSERT_TRUE(parseMqttCommandJson("{\"id\":\"h\",\"cmd\":\"hwMap\"}", cmd));
-    TEST_ASSERT_EQUAL((int)MqttCommandKind::HwMap, (int)cmd.kind);
-    TEST_ASSERT_TRUE(parseMqttCommandJson("{\"id\":\"h\",\"cmd\":\"HWMAP\"}", cmd));
-    TEST_ASSERT_EQUAL((int)MqttCommandKind::HwMap, (int)cmd.kind);
-
-    TEST_ASSERT_TRUE(parseMqttCommandJson("{\"id\":\"t\",\"cmd\":\"trigMap\"}", cmd));
-    TEST_ASSERT_EQUAL((int)MqttCommandKind::TrigMap, (int)cmd.kind);
-    TEST_ASSERT_TRUE(parseMqttCommandJson("{\"id\":\"t\",\"cmd\":\"TRIGMAP\"}", cmd));
-    TEST_ASSERT_EQUAL((int)MqttCommandKind::TrigMap, (int)cmd.kind);
-
-    TEST_ASSERT_TRUE(parseMqttCommandJson("{\"id\":\"p\",\"cmd\":\"Programs\"}", cmd));
-    TEST_ASSERT_EQUAL((int)MqttCommandKind::List, (int)cmd.kind);
-    TEST_ASSERT_TRUE(parseMqttCommandJson("{\"id\":\"p\",\"cmd\":\"PROGRAMS\"}", cmd));
-    TEST_ASSERT_EQUAL((int)MqttCommandKind::List, (int)cmd.kind);
-
+    TEST_ASSERT_FALSE(parseMqttCommandJson("{\"id\":\"h\",\"cmd\":\"hwMap\"}", cmd));
+    TEST_ASSERT_FALSE(parseMqttCommandJson("{\"id\":\"h\",\"cmd\":\"HWMAP\"}", cmd));
+    TEST_ASSERT_FALSE(parseMqttCommandJson("{\"id\":\"t\",\"cmd\":\"trigMap\"}", cmd));
+    TEST_ASSERT_FALSE(parseMqttCommandJson("{\"id\":\"p\",\"cmd\":\"list\"}", cmd));
+    TEST_ASSERT_FALSE(parseMqttCommandJson("{\"id\":\"p\",\"cmd\":\"programs\"}", cmd));
     TEST_ASSERT_FALSE(parseMqttCommandJson("{\"id\":\"x\",\"cmd\":\"hwmaps\"}", cmd));
     TEST_ASSERT_FALSE(parseMqttCommandJson("{\"id\":\"x\",\"cmd\":\"program\"}", cmd));
+    TEST_ASSERT_TRUE(parseMqttCommandJson("{\"id\":\"ok\",\"cmd\":\"prglist\"}", cmd));
+    TEST_ASSERT_EQUAL((int)MqttCommandKind::List, (int)cmd.kind);
 }
 
 void test_parse_set_thermostat() {
@@ -329,7 +325,7 @@ int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_parse_run);
     RUN_TEST(test_parse_stop_list_status);
-    RUN_TEST(test_catalog_cmds_ignore_case);
+    RUN_TEST(test_catalog_cmds_byte_exact);
     RUN_TEST(test_parse_set_thermostat);
     RUN_TEST(test_parse_set_input_ref);
     RUN_TEST(test_parse_set_time);

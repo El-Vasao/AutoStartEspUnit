@@ -13,7 +13,6 @@
 #include "common/Constants.h"
 #include "common/ErrorCodes.h"
 #include "common/EspHal.h"
-#include "common/Fnv1a.h"
 #include "common/Logger.h"
 #include "common/Pins.h"
 #include "common/Utils.h"
@@ -44,35 +43,6 @@ static size_t encodeMqttStatusForPublish(Print& p, void* ctx) {
     } else {
         emitMqttStatusDeltaJson(*c->cur, *c->prev, config.getBase(), fc);
     }
-    return fc.written();
-}
-
-static size_t encodeProgramsTopic(Print& p, void* /*ctx*/) {
-    CountingForwarder fc(p);
-    (void)config.emitProgramIndexArray(fc);
-    return fc.written();
-}
-
-static size_t encodeHwMapTopic(Print& p, void* /*ctx*/) {
-    CountingForwarder fc(p);
-    emitHwMapObject(config.getBase(), fc);
-    return fc.written();
-}
-
-static size_t encodeTrigMapTopic(Print& p, void* /*ctx*/) {
-    CountingForwarder fc(p);
-    emitTrigMapObject(config.getBase(), fc);
-    return fc.written();
-}
-
-struct HashHexCtx {
-    uint32_t hash;
-};
-
-static size_t encodeHashHex(Print& p, void* ctx) {
-    CountingForwarder fc(p);
-    auto* c = reinterpret_cast<const HashHexCtx*>(ctx);
-    writeFnv1a32Hex(fc, c->hash);
     return fc.written();
 }
 
@@ -167,6 +137,8 @@ MqttClient::MqttClient(Client& client)
 {
     _fsm.setPublishCallback(&MqttClient::onPublishThunk, this);
     _fsm.setTeleDequeuedCallback(&MqttClient::onTeleDequeuedThunk, this);
+    _fsm.setQos1CompleteCallback(&MqttClient::onQos1CompleteThunk, this);
+    _tele.begin();
 }
 
 uint8_t MqttClient::getConsecutiveConnectFails() const {
@@ -186,10 +158,10 @@ void MqttClient::joinTopic_(char* out, size_t outSz, const char* prefix, const c
 
 void MqttClient::rebuildTopics_(const char* prefix) {
     joinTopic_(_topicOnline, sizeof(_topicOnline), prefix, MqttTopics::ONLINE);
+    joinTopic_(_topicMeta, sizeof(_topicMeta), prefix, MqttTopics::META);
     joinTopic_(_topicState, sizeof(_topicState), prefix, MqttTopics::STATE);
-    joinTopic_(_topicPrograms, sizeof(_topicPrograms), prefix, MqttTopics::PROGRAMS);
-    joinTopic_(_topicHwMap, sizeof(_topicHwMap), prefix, MqttTopics::HW_MAP);
-    joinTopic_(_topicTrigMap, sizeof(_topicTrigMap), prefix, MqttTopics::TRIG_MAP);
+    joinTopic_(_topicTele, sizeof(_topicTele), prefix, MqttTopics::TELEMETRY);
+    joinTopic_(_topicErr, sizeof(_topicErr), prefix, MqttTopics::FAULTS);
     joinTopic_(_topicCmd, sizeof(_topicCmd), prefix, MqttTopics::CMD);
     joinTopic_(_topicReply, sizeof(_topicReply), prefix, MqttTopics::REPLY);
 #if defined(AUTOSTART_MQTT_DEBUG)
@@ -289,6 +261,10 @@ void MqttClient::resetSessionLocal_() {
     _preemptedRunId[0] = '\0';
     _preemptedRunProgram = 0;
     _cmdBusy = false;
+    _telemetryPullPending = false;
+    _telemetryPullAfter = 0;
+    if (_tele.packInFlight()) _tele.abandonPack();
+    _qos1PackKind = Qos1PackKind::None;
 }
 
 void MqttClient::onTeleDequeuedThunk(void* ctx, MqttFsmClient::TeleKind kind) {
@@ -314,6 +290,17 @@ void MqttClient::onTeleDequeued_(MqttFsmClient::TeleKind kind) {
 }
 
 void MqttClient::loop() {
+    const uint32_t now = millis();
+    // Offline ingest + wear-limited spill (independent of MQTT session).
+    syncTeleAnchor_();
+    {
+        StatusSnapshot snap{};
+        captureStatusSnapshot_(snap, false);
+        ingestTeleFromSnapshot_(snap, now);
+    }
+    _tele.noteMqttOnline(_fsm.isConnected() && _birth == BirthPhase::Steady);
+    _tele.tickPersist(now, false);
+
     if (!_reconnectEnabled && !_fsm.isDisconnectPending() && !_fsm.isConnected() &&
         _fsm.state() != MqttFsmClient::State::TcpConnecting &&
         _fsm.state() != MqttFsmClient::State::MqttConnecting) {
@@ -321,8 +308,6 @@ void MqttClient::loop() {
     }
 
     const bool modemCtrlBusy = _ctrlPlaneBusy && _ctrlPlaneBusy(_ctrlPlaneBusyCtx);
-
-    const uint32_t now = millis();
     if (_reconnectEnabled && !_fsm.isConnected() && !modemCtrlBusy &&
         (now - _lastReconnectAttempt > NetTiming::MQTT_RECONNECT_INTERVAL_MS)) {
         if (_fsm.state() == MqttFsmClient::State::Idle || _fsm.state() == MqttFsmClient::State::Error) {
@@ -419,9 +404,11 @@ void MqttClient::loop() {
             // Один раз: снять брошенный retain префикса до публикаций нового birth.
             if (_prefixTombstoneDue && _bornPrefix[0] && teleIdle && !_fsm.hasOutbound()) {
                 char t[TextBytes::Mqtt::TOPIC];
+                // Clear retain under the previous prefix for current topic names only.
+                // Do not tombstone legacy tele/err/programs/hwMap/trigMap slots.
                 static const char* kSuf[] = {
-                    MqttTopics::ONLINE, MqttTopics::STATE, MqttTopics::PROGRAMS,
-                    MqttTopics::HW_MAP, MqttTopics::TRIG_MAP
+                    MqttTopics::ONLINE, MqttTopics::META, MqttTopics::STATE, MqttTopics::TELEMETRY,
+                    MqttTopics::FAULTS
                 };
                 bool allOk = true;
                 for (const char* suf : kSuf) {
@@ -453,40 +440,18 @@ void MqttClient::tickBirth_(bool txOk, bool subReady, bool teleIdle) {
     if (_fsm.hasOutbound()) return; // ждать опустошения эпохи SEND по пустой очереди
 
     if (_birth == BirthPhase::WaitSuback) {
-        _birth = BirthPhase::CatalogPrograms;
+        _birth = BirthPhase::Meta;
     }
 
-    if (_birth == BirthPhase::CatalogPrograms) {
-        if (!_programsCatalogDirty) {
-            _birth = BirthPhase::CatalogHwMap;
-        } else if (publishProgramsHash_()) {
-            _birth = BirthPhase::CatalogHwMap;
-            return;
-        } else {
-            // Пропустить неудачный каталог; birth продолжается; повтор позже в Steady.
-            _birth = BirthPhase::CatalogHwMap;
-        }
-    }
-    if (_birth == BirthPhase::CatalogHwMap) {
-        if (!_hwCatalogDirty) {
-            _birth = BirthPhase::CatalogTrigMap;
-        } else if (publishHwMapHash_()) {
-            _birth = BirthPhase::CatalogTrigMap;
-            return;
-        } else {
-            _birth = BirthPhase::CatalogTrigMap;
-        }
-    }
-    if (_birth == BirthPhase::CatalogTrigMap) {
-        if (!_trigCatalogDirty) {
-            _birth = BirthPhase::FullState;
-        } else if (publishTrigMapHash_()) {
+    if (_birth == BirthPhase::Meta) {
+        if (publishMeta_()) {
             _birth = BirthPhase::FullState;
             return;
-        } else {
-            _birth = BirthPhase::FullState;
         }
+        // Fail-soft: skip meta, continue birth.
+        _birth = BirthPhase::FullState;
     }
+
     if (_birth == BirthPhase::FullState) {
         if (_fsm.hasFullTeleOutbound()) return;
         if (publishStatus(true)) {
@@ -513,26 +478,30 @@ void MqttClient::tickSteady_(bool txOk, bool subReady, bool teleIdle) {
     (void)subReady;
     const uint32_t now = millis();
 
-    // В тихие промежутки помечать хеши каталога грязными (слот retain = 8 hex, не тело).
-    if (teleIdle && !_fsm.hasOutbound()) {
-        if (_programsCatalogDirty) {
-            if (publishProgramsHash_()) return;
-        } else if (_hwCatalogDirty) {
-            if (publishHwMapHash_()) return;
-        } else if (_trigCatalogDirty) {
-            if (publishTrigMapHash_()) return;
-        }
-    }
-
     if (!teleIdle) return;
     if (_fsm.hasFullTeleOutbound()) return; // нет дельты, пока full ждёт отправки
 
-    // Пометить каталоги грязными, когда хеш конфига ушёл дальше опубликованного.
+    // Hash drift → republish whole retained /meta (hashes live only there).
     {
         const auto& base = config.getBase();
         if (config.programsRev() != _publishedProgramsRev) _programsCatalogDirty = true;
         if (hwMapObjectFnv(base) != _publishedHwMapRev) _hwCatalogDirty = true;
         if (trigMapObjectFnv(base) != _publishedTrigMapRev) _trigCatalogDirty = true;
+    }
+    if ((_programsCatalogDirty || _hwCatalogDirty || _trigCatalogDirty) && !_fsm.hasOutbound()) {
+        if (publishMeta_()) return;
+    }
+
+    // faults > telemetry pull on shared QoS1; do not block online/state path.
+    if (!_fsm.qos1ReplyPending() && !_fsm.hasOutbound()) {
+        if (tryPublishErrPack_()) {
+            core.cooperate();
+            return;
+        }
+        if (_telemetryPullPending && tryPublishTelePack_()) {
+            core.cooperate();
+            return;
+        }
     }
 
     const auto& mqttCfg = config.getBase().mqtt;
@@ -573,82 +542,79 @@ bool MqttClient::publishOnline_(bool on) {
     return true;
 }
 
-bool MqttClient::publishProgramsHash_() {
-    if (!_topicPrograms[0]) return false;
-    HashHexCtx ctx{config.programsRev()};
+bool MqttClient::publishMeta_() {
+    if (!_topicMeta[0]) return false;
+    const auto& base = config.getBase();
+    struct MetaCtx {
+        uint32_t prg;
+        uint32_t hw;
+        uint32_t trig;
+    } ctx{config.programsRev(), hwMapObjectFnv(base), trigMapObjectFnv(base)};
+    auto encode = [](Print& p, void* v) -> size_t {
+        CountingForwarder fc(p);
+        auto* c = reinterpret_cast<const MetaCtx*>(v);
+        emitMqttMetaJson(core.getVersionString(), Tele::MQTT_PROTO_VERSION, c->prg, c->hw, c->trig, fc);
+        return fc.written();
+    };
     size_t measured = 0;
-    if (!_fsm.publishPrintedMeasured(_topicPrograms, encodeHashHex, &ctx, 8, true, false, &measured,
+    if (!_fsm.publishPrintedMeasured(_topicMeta, encode, &ctx, 160, true, false, &measured,
                                      MqttFsmClient::TeleKind::Catalog, 0)) {
         return false;
     }
+    _publishedProgramsRev = ctx.prg;
+    _publishedHwMapRev = ctx.hw;
+    _publishedTrigMapRev = ctx.trig;
     _programsCatalogDirty = false;
-    _publishedProgramsRev = ctx.hash;
-    logger.log(LogModule::MqttClient, "pub programs hash bytes=%u\n", (unsigned)measured);
-    return true;
-}
-
-bool MqttClient::publishHwMapHash_() {
-    if (!_topicHwMap[0]) return false;
-    HashHexCtx ctx{hwMapObjectFnv(config.getBase())};
-    size_t measured = 0;
-    if (!_fsm.publishPrintedMeasured(_topicHwMap, encodeHashHex, &ctx, 8, true, false, &measured,
-                                     MqttFsmClient::TeleKind::Catalog, 0)) {
-        return false;
-    }
     _hwCatalogDirty = false;
-    _publishedHwMapRev = ctx.hash;
-    logger.log(LogModule::MqttClient, "pub hwMap hash bytes=%u\n", (unsigned)measured);
-    return true;
-}
-
-bool MqttClient::publishTrigMapHash_() {
-    if (!_topicTrigMap[0]) return false;
-    HashHexCtx ctx{trigMapObjectFnv(config.getBase())};
-    size_t measured = 0;
-    if (!_fsm.publishPrintedMeasured(_topicTrigMap, encodeHashHex, &ctx, 8, true, false, &measured,
-                                     MqttFsmClient::TeleKind::Catalog, 0)) {
-        return false;
-    }
     _trigCatalogDirty = false;
-    _publishedTrigMapRev = ctx.hash;
-    logger.log(LogModule::MqttClient, "pub trigMap hash bytes=%u\n", (unsigned)measured);
+    logger.log(LogModule::MqttClient, "pub meta bytes=%u\n", (unsigned)measured);
     return true;
 }
 
-bool MqttClient::publishProgramsBody_() {
-    if (!_topicPrograms[0]) return false;
-    size_t measured = 0;
-    if (!_fsm.publishPrintedMeasured(_topicPrograms, encodeProgramsTopic, nullptr,
-                                     JsonBytes::Mqtt::PROGRAMS_TOPIC_JSON_MAX, false, false, &measured,
-                                     MqttFsmClient::TeleKind::Catalog, 0)) {
-        return false;
-    }
-    // Тело без retain: слот хеша у брокера не обновлять; dirty снимает только publish*Hash_.
-    logger.log(LogModule::MqttClient, "pub programs body bytes=%u\n", (unsigned)measured);
-    return true;
+void MqttClient::markCatalogDirty_() {
+    _programsCatalogDirty = true;
+    _hwCatalogDirty = true;
+    _trigCatalogDirty = true;
 }
 
-bool MqttClient::publishHwMapBody_() {
-    if (!_topicHwMap[0]) return false;
+bool MqttClient::publishCatalogReply_(PendingKind kind, const char* id) {
+    if (!_topicReply[0] || !id || !id[0]) return false;
+    struct Ctx {
+        const char* id;
+        PendingKind kind;
+    } ctx{id, kind};
+    auto encode = [](Print& p, void* v) -> size_t {
+        CountingForwarder fc(p);
+        auto* c = reinterpret_cast<const Ctx*>(v);
+        fc.print("{\"id\":\"");
+        fc.print(c->id);
+        fc.print("\",\"code\":");
+        fc.print(static_cast<unsigned>(MqttCmd::CODE_OK));
+        if (c->kind == PendingKind::List) {
+            fc.print(",\"prgList\":");
+            (void)config.emitProgramIndexArray(fc);
+        } else if (c->kind == PendingKind::HwMap) {
+            fc.print(",\"hwMap\":");
+            emitHwMapObject(config.getBase(), fc);
+        } else if (c->kind == PendingKind::TrigMap) {
+            fc.print(",\"trigMap\":");
+            emitTrigMapObject(config.getBase(), fc);
+        }
+        fc.print('}');
+        return fc.written();
+    };
     size_t measured = 0;
-    if (!_fsm.publishPrintedMeasured(_topicHwMap, encodeHwMapTopic, nullptr,
-                                     JsonBytes::Mqtt::HWMAP_TOPIC_JSON_MAX, false, false, &measured,
-                                     MqttFsmClient::TeleKind::Catalog, 0)) {
+    if (!_fsm.publishPrintedMeasured(_topicReply, encode, &ctx, JsonBytes::Mqtt::FAT_REPLY_JSON_MAX, false,
+                                     true, &measured, MqttFsmClient::TeleKind::None, 1 /*QoS1*/)) {
+        if (measured > JsonBytes::Mqtt::FAT_REPLY_JSON_MAX) {
+            logger.log(LogModule::MqttClient, "catalog reply oversized id=%s bytes=%u\n", id,
+                       (unsigned)measured);
+            return publishThinReply_(id, MqttCmd::CODE_UNPROCESSABLE);
+        }
         return false;
     }
-    logger.log(LogModule::MqttClient, "pub hwMap body bytes=%u\n", (unsigned)measured);
-    return true;
-}
-
-bool MqttClient::publishTrigMapBody_() {
-    if (!_topicTrigMap[0]) return false;
-    size_t measured = 0;
-    if (!_fsm.publishPrintedMeasured(_topicTrigMap, encodeTrigMapTopic, nullptr,
-                                     JsonBytes::Mqtt::TRIGMAP_TOPIC_JSON_MAX, false, false, &measured,
-                                     MqttFsmClient::TeleKind::Catalog, 0)) {
-        return false;
-    }
-    logger.log(LogModule::MqttClient, "pub trigMap body bytes=%u\n", (unsigned)measured);
+    logger.log(LogModule::MqttClient, "pub catalog reply id=%s kind=%u bytes=%u\n", id, (unsigned)kind,
+               (unsigned)measured);
     return true;
 }
 
@@ -667,6 +633,16 @@ void MqttClient::failQueuedInboundOnDisconnect_() {
         finalizeIdRing_(cmd.id, MqttCmd::CODE_INTERNAL);
         logger.log(LogModule::MqttClient, "disconnect: fail queued id=%s\n", cmd.id);
     }
+}
+
+void MqttClient::prepareRebootSpill() {
+    syncTeleAnchor_();
+    _tele.tickPersist(millis(), true);
+    _tele.invalidateUptimeHalf();
+}
+
+void MqttClient::trimTeleFlash(uint8_t keepMax) {
+    _tele.trimOldestSegments(keepMax);
 }
 
 void MqttClient::disconnect() {
@@ -727,34 +703,24 @@ bool MqttClient::publishStatus(bool forceFull) {
 
     const bool needFull = forceFull || !_havePublishedBaseline;
     StatusSnapshot snapshot{};
-    captureStatusSnapshot_(snapshot, needFull);
-
-    // markDelivered только по undelivered; full history не должна повторно ждать confirm.
-    ErrorSnapshotEntry undeliv[ErrorHistory::CAPACITY]{};
-    const uint8_t undelivN = core.getErrorManager().copyUndelivered(undeliv, ErrorHistory::CAPACITY);
-
-    if (_lastErrAwaitConfirm && !needFull) {
-        snapshot.lastErrCount = 0;
-    }
+    captureStatusSnapshot_(snapshot, false);
+    // Faults leave via `/faults`; keep snapshot clean for `/state`.
+    snapshot.lastErrCount = 0;
 
     if (!needFull) {
-        // Путь фронта идёт через tryPublishEdgeStatus_, проверка уже была; пропуск оставлен для надёжности.
-        if (snapshot.lastErrCount == 0 &&
-            !mqttStatusHasSignificantChanges(snapshot, _lastPublished, config.getBase())) {
+        if (!mqttStatusHasSignificantChanges(snapshot, _lastPublished, config.getBase())) {
             return false;
         }
     }
 
-    // Назначить seq: при замене неотправленного Tele взять seq из очереди, иначе выдать следующий.
     uint32_t seq;
     if (_haveQueuedStateSeq && (_queuedStateIsFull || !needFull)) {
         seq = _queuedStateSeq;
     } else if (_haveQueuedStateSeq && needFull) {
-        // Full заменяет ждущую дельту — оставить тот же ещё не израсходованный seq.
         seq = _queuedStateSeq;
     } else {
         seq = _haveSeq ? (_statusSeq + 1u) : 1u;
-        if (seq == 0) seq = 1; // перескок через 0
+        if (seq == 0) seq = 1;
     }
     snapshot.seq = seq;
 
@@ -763,49 +729,16 @@ bool MqttClient::publishStatus(bool forceFull) {
         needFull ? MqttFsmClient::TeleKind::Full : MqttFsmClient::TeleKind::Delta;
     const uint16_t maxBytes = JsonBytes::Mqtt::STATUS_PAYLOAD_MAX_BYTES;
 
-    auto tryEncode = [&](StatusSnapshot& snap, size_t* measuredOut) -> bool {
-        PublishStatusCtx ctx{&snap, needFull ? nullptr : &_lastPublished, needFull};
-        return _fsm.publishPrintedMeasured(_topicState, encodeMqttStatusForPublish, &ctx, maxBytes,
-                                           needFull /*retain*/, false, measuredOut, kind, 0);
-    };
-
+    PublishStatusCtx ctx{&snapshot, needFull ? nullptr : &_lastPublished, needFull};
     size_t measured = 0;
-    bool published = tryEncode(snapshot, &measured);
-    if (!published && measured > maxBytes) {
-        logger.log(LogModule::MqttClient, "publishStatus: JSON too large (max %u, got %u)\n",
-                   (unsigned)maxBytes, (unsigned)measured);
-
-        // Failsafe 1: only active err (drop inactive history that bloated the ring).
-        if (snapshot.lastErrCount > 0) {
-            uint8_t w = 0;
-            for (uint8_t i = 0; i < snapshot.lastErrCount; i++) {
-                if (!snapshot.lastErr[i].active) continue;
-                if (w != i) snapshot.lastErr[w] = snapshot.lastErr[i];
-                w++;
-            }
-            if (w < snapshot.lastErrCount) {
-                snapshot.lastErrCount = w;
-                logger.log(LogModule::MqttClient, "publishStatus: failsafe trim err→active (%u)\n",
-                           (unsigned)w);
-                measured = 0;
-                published = tryEncode(snapshot, &measured);
-            }
-        }
-
-        // Failsafe 2: omit err entirely so birth/online can proceed.
-        if (!published && snapshot.lastErrCount > 0) {
-            snapshot.lastErrCount = 0;
-            logger.log(LogModule::MqttClient, "publishStatus: failsafe drop err\n");
-            measured = 0;
-            published = tryEncode(snapshot, &measured);
-        }
-
-        if (!published) {
-            logger.log(LogModule::MqttClient, "publishStatus: oversized after failsafe (max %u, got %u)\n",
+    const bool published =
+        _fsm.publishPrintedMeasured(_topicState, encodeMqttStatusForPublish, &ctx, maxBytes,
+                                    needFull /*retain*/, false, &measured, kind, 0);
+    if (!published) {
+        if (measured > maxBytes) {
+            logger.log(LogModule::MqttClient, "publishStatus: oversized (max %u, got %u)\n",
                        (unsigned)maxBytes, (unsigned)measured);
-            return false;
         }
-    } else if (!published) {
         return false;
     }
 
@@ -822,18 +755,6 @@ bool MqttClient::publishStatus(bool forceFull) {
     _queuedEncoded = snapshot;
     _haveQueuedEncoded = true;
 
-    if (!_lastErrAwaitConfirm && undelivN > 0) {
-        _lastErrPendingCount = undelivN;
-        for (uint8_t i = 0; i < undelivN && i < ErrorHistory::CAPACITY; i++) {
-            _lastErrPending[i].code = undeliv[i].code;
-            _lastErrPending[i].active = undeliv[i].active;
-            _lastErrPending[i].uptimeSec = undeliv[i].uptimeSec;
-            strlcpy(_lastErrPending[i].msg, undeliv[i].msg, sizeof(_lastErrPending[i].msg));
-        }
-        _lastErrAwaitConfirm = true;
-    }
-
-    // Здесь _lastPublished не двигать — ждать снятия Tele с очереди (путь SEND).
     logger.log(LogModule::MqttClient, "pub state %s seq=%lu bytes=%u\n", needFull ? "full" : "delta",
                (unsigned long)seq, (unsigned)measured);
     return true;
@@ -844,27 +765,183 @@ bool MqttClient::tryPublishEdgeStatus_() {
     if (_fsm.hasFullTeleOutbound()) return false;
     StatusSnapshot snapshot{};
     captureStatusSnapshot_(snapshot, false);
-    if (_lastErrAwaitConfirm) snapshot.lastErrCount = 0;
-
-    if (snapshot.lastErrCount == 0 &&
-        !mqttStatusHasEdgeChanges(snapshot, _lastPublished, config.getBase())) {
+    snapshot.lastErrCount = 0;
+    if (!mqttStatusHasEdgeChanges(snapshot, _lastPublished, config.getBase())) {
         return false;
     }
     return publishStatus(false);
 }
 
 void MqttClient::confirmLastErrDelivery_() {
-    if (!_lastErrAwaitConfirm) return;
-    if (_fsm.hasOutbound()) return;
-    if (_ctrlPlaneBusy && _ctrlPlaneBusy(_ctrlPlaneBusyCtx)) return;
-    core.getErrorManager().markDelivered(_lastErrPending, _lastErrPendingCount);
-    _lastErrAwaitConfirm = false;
-    _lastErrPendingCount = 0;
+    // Legacy path (state-bundled err) retired; `/faults` uses onQos1Complete_.
 }
 
 void MqttClient::abandonLastErrDelivery_() {
     if (!_lastErrAwaitConfirm) return;
-    logger.log(LogModule::MqttClient, "last_err delivery dropped (session/tcp) — will retry\n");
+    logger.log(LogModule::MqttClient, "err pack dropped (session/tcp) — will retry\n");
     _lastErrAwaitConfirm = false;
     _lastErrPendingCount = 0;
+    if (_qos1PackKind == Qos1PackKind::Err) _qos1PackKind = Qos1PackKind::None;
+    if (_tele.packInFlight()) _tele.abandonPack();
+}
+
+void MqttClient::onQos1CompleteThunk(void* ctx, uint16_t packetId, bool acked) {
+    if (!ctx) return;
+    static_cast<MqttClient*>(ctx)->onQos1Complete_(packetId, acked);
+}
+
+void MqttClient::onQos1Complete_(uint16_t packetId, bool acked) {
+    (void)packetId;
+    const Qos1PackKind kind = _qos1PackKind;
+    _qos1PackKind = Qos1PackKind::None;
+    if (kind == Qos1PackKind::Err) {
+        if (acked && _lastErrAwaitConfirm) {
+            core.getErrorManager().markDelivered(_lastErrPending, _lastErrPendingCount);
+            _lastErrAwaitConfirm = false;
+            _lastErrPendingCount = 0;
+            logger.log(LogModule::MqttClient, "err pack PUBACK — marked delivered\n");
+        } else if (!acked) {
+            _lastErrAwaitConfirm = false;
+            _lastErrPendingCount = 0;
+            logger.log(LogModule::MqttClient, "err pack QoS1 failed — retry later\n");
+        }
+        return;
+    }
+    if (kind == Qos1PackKind::Tele) {
+        if (acked) {
+            const int32_t maxEp = _tele.packMaxEpoch();
+            _tele.markPackDelivered();
+            // Advance pull watermark so the next pack does not resend the same samples.
+            if (maxEp > _telemetryPullAfter) {
+                _telemetryPullAfter = maxEp;
+                (void)_tele.discardThrough(maxEp);
+            }
+            if (!_tele.hasPendingAfter(_telemetryPullAfter)) {
+                _telemetryPullPending = false;
+            }
+            logger.log(LogModule::MqttClient, "telemetry pack PUBACK after=%ld\n",
+                       (long)_telemetryPullAfter);
+        } else {
+            _tele.abandonPack();
+            logger.log(LogModule::MqttClient, "telemetry pack QoS1 failed — retry later\n");
+        }
+    }
+}
+
+void MqttClient::syncTeleAnchor_() {
+    auto& ts = core.getTimeSync();
+    if (!ts.isSynced()) {
+        if (!_tele.anchorValid() && _tele.nvsSeedEpoch() != 0) {
+            _tele.restoreAnchorFromSeed(_tele.nvsSeedEpoch(), millis());
+        }
+        return;
+    }
+    const time_t epoch = ts.epochUtc();
+    if (epoch > 0) {
+        _tele.noteEpochSynced(static_cast<uint32_t>(epoch), millis(), millis());
+    }
+}
+
+void MqttClient::ingestTeleFromSnapshot_(const StatusSnapshot& snap, uint32_t nowMs) {
+    const bool online = _fsm.isConnected() && _birth == BirthPhase::Steady;
+    if (snap.voltageValid) {
+        (void)_tele.ingest(TeleKindId::Voltage, snap.voltage, nowMs, online);
+    }
+    (void)_tele.ingest(TeleKindId::Engine, snap.engineRunning ? 1.0f : 0.0f, nowMs, online);
+    for (int i = 0; i < HardwareLimits::SENSORS && i < 3; i++) {
+        if (!snap.tempSensors[i].valid || !snap.tempSensors[i].id) continue;
+        TeleKindId k = TeleKindId::T1;
+        if (snap.tempSensors[i].id == 2) k = TeleKindId::T2;
+        else if (snap.tempSensors[i].id == 3) k = TeleKindId::T3;
+        else if (snap.tempSensors[i].id != 1) continue;
+        (void)_tele.ingest(k, snap.tempSensors[i].t, nowMs, online);
+    }
+    uint16_t inputsBits = 0;
+    for (int i = 0; i < HardwareLimits::INPUTS; i++) {
+        if (snap.inputState[i]) inputsBits = static_cast<uint16_t>(inputsBits | (1u << i));
+    }
+    uint16_t relaysBits = 0;
+    for (int i = 0; i < HardwareLimits::RELAYS; i++) {
+        if (snap.relayState[i]) relaysBits = static_cast<uint16_t>(relaysBits | (1u << i));
+    }
+    (void)_tele.ingest(TeleKindId::Inputs, static_cast<float>(inputsBits), nowMs, online);
+    (void)_tele.ingest(TeleKindId::Relays, static_cast<float>(relaysBits), nowMs, online);
+    _lastTeleIngestMs = nowMs;
+}
+
+bool MqttClient::tryPublishErrPack_() {
+    if (!_topicErr[0] || _lastErrAwaitConfirm) return false;
+    if (_fsm.qos1ReplyPending()) return false;
+
+    ErrorSnapshotEntry undeliv[ErrorHistory::CAPACITY]{};
+    const uint8_t n = core.getErrorManager().copyUndelivered(undeliv, ErrorHistory::CAPACITY);
+    if (n == 0) return false;
+
+    syncTeleAnchor_();
+    if (!_tele.anchorValid()) return false;
+
+    int32_t epochs[ErrorHistory::CAPACITY]{};
+    for (uint8_t i = 0; i < n; i++) {
+        epochs[i] = _tele.epochFromUptime(undeliv[i].uptimeSec * 1000u);
+        _lastErrPending[i] = undeliv[i];
+        _lastErrEpochs[i] = epochs[i];
+    }
+    _lastErrPendingCount = n;
+
+    struct Ctx {
+        ErrorSnapshotEntry* ev;
+        int32_t* ep;
+        uint8_t n;
+    } ctx{undeliv, epochs, n};
+
+    auto encode = [](Print& p, void* v) -> size_t {
+        CountingForwarder fc(p);
+        auto* c = reinterpret_cast<Ctx*>(v);
+        emitMqttErrPackJson(c->ev, c->n, c->ep, fc);
+        return fc.written();
+    };
+
+    size_t measured = 0;
+    if (!_fsm.publishPrintedMeasured(_topicErr, encode, &ctx, JsonBytes::Mqtt::STATUS_PAYLOAD_MAX_BYTES,
+                                     false, false, &measured, MqttFsmClient::TeleKind::Pack, 1)) {
+        return false;
+    }
+    _lastErrAwaitConfirm = true;
+    _qos1PackKind = Qos1PackKind::Err;
+    logger.log(LogModule::MqttClient, "pub err n=%u bytes=%u\n", (unsigned)n, (unsigned)measured);
+    return true;
+}
+
+bool MqttClient::tryPublishTelePack_() {
+    if (!_topicTele[0] || !_telemetryPullPending) return false;
+    if (_fsm.qos1ReplyPending()) return false;
+    if (_tele.packInFlight()) return false;
+    syncTeleAnchor_();
+    if (!_tele.hasPendingAfter(_telemetryPullAfter)) {
+        _telemetryPullPending = false;
+        return false;
+    }
+
+    struct Ctx {
+        TeleStore* store;
+        int32_t after;
+    } ctx{&_tele, _telemetryPullAfter};
+
+    auto encode = [](Print& p, void* v) -> size_t {
+        CountingForwarder fc(p);
+        auto* c = reinterpret_cast<Ctx*>(v);
+        if (c->store->encodePackJsonAfter(fc, c->after, Tele::PACK_EVENTS_MAX) == 0) return 0;
+        return fc.written();
+    };
+
+    size_t measured = 0;
+    if (!_fsm.publishPrintedMeasured(_topicTele, encode, &ctx, JsonBytes::Mqtt::STATUS_PAYLOAD_MAX_BYTES,
+                                     false, false, &measured, MqttFsmClient::TeleKind::Pack, 1)) {
+        if (_tele.packInFlight()) _tele.abandonPack();
+        return false;
+    }
+    _qos1PackKind = Qos1PackKind::Tele;
+    logger.log(LogModule::MqttClient, "pub telemetry bytes=%u after=%ld\n", (unsigned)measured,
+               (long)_telemetryPullAfter);
+    return true;
 }

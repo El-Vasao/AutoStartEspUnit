@@ -8,15 +8,15 @@
 #include "common/Constants.h"
 #include "core/ErrorManager.h"
 #include "mqtt/MqttCommand.h"
+#include "mqtt/TeleStore.h"
 
 struct AppPorts;
 #include "mqtt/MqttFsmClient.h"
 
 /**
- * MQTT: online/state + programs/hwMap/trigMap + cmd/reply.
- * На линии: ack на входе (202|4xx|503), затем один тонкий итоговый ответ.
- * Слоты retain каталога — хеши из 8 hex; list/hwmap публикуют тела с retain=false.
- * run/stop/set/set_time: кольцо id (16) резервируется на входе.
+ * MQTT: meta/online/state/telemetry/faults + cmd/reply.
+ * State = panel (QoS0). Chart ring → /telemetry on cmd=telemetry; faults → /faults.
+ * Catalog bodies (prglist/hwmap/trigmap) arrive in /reply with code.
  */
 class MqttClient {
     friend struct MqttClientTestAccess;
@@ -54,6 +54,11 @@ public:
     void onProgramLifecycle(uint8_t programId, bool finishedOk);
     static void onProgramLifecycleThunk(void* ctx, uint8_t programId, bool finishedOk);
 
+    /// Controlled reboot: epoch-spill dirty RAM if anchor valid.
+    void prepareRebootSpill();
+    /// OTA / FS pressure: keep at most `keepMax` flash segments.
+    void trimTeleFlash(uint8_t keepMax);
+
 #if defined(AUTOSTART_MQTT_DEBUG)
     /// Publish one downlink chunk on `{prefix}/cfg` or `{prefix}/prg` (suffix = "cfg"|"prg").
     bool publishDebugChunk(const char* suffix, const char* payload, uint16_t len);
@@ -66,13 +71,13 @@ private:
 
     enum class BirthPhase : uint8_t {
         WaitSuback,
-        CatalogPrograms,
-        CatalogHwMap,
-        CatalogTrigMap,
+        Meta,
         FullState,
         OnlineTrue,
         Steady,
     };
+
+    enum class Qos1PackKind : uint8_t { None, Reply, Err, Tele };
 
     struct PendingReply {
         PendingKind kind{PendingKind::None};
@@ -136,6 +141,11 @@ private:
     bool _lastErrAwaitConfirm{false};
     ErrorSnapshotEntry _lastErrPending[ErrorHistory::CAPACITY]{};
     uint8_t _lastErrPendingCount{0};
+    int32_t _lastErrEpochs[ErrorHistory::CAPACITY]{};
+
+    TeleStore _tele{};
+    Qos1PackKind _qos1PackKind{Qos1PackKind::None};
+    uint32_t _lastTeleIngestMs{0};
 
     bool _cmdBusy{false};
     PendingReply _pending[MqttCmd::PENDING_REPLY_DEPTH]{};
@@ -160,12 +170,14 @@ private:
     char _mqttUser[TextBytes::Mqtt::USER]{};
     char _mqttPass[TextBytes::Mqtt::PASS]{};
     char _topicOnline[TextBytes::Mqtt::TOPIC]{};
+    char _topicMeta[TextBytes::Mqtt::TOPIC]{};
     char _topicState[TextBytes::Mqtt::TOPIC]{};
-    char _topicPrograms[TextBytes::Mqtt::TOPIC]{};
-    char _topicHwMap[TextBytes::Mqtt::TOPIC]{};
-    char _topicTrigMap[TextBytes::Mqtt::TOPIC]{};
+    char _topicTele[TextBytes::Mqtt::TOPIC]{}; ///< /telemetry
+    char _topicErr[TextBytes::Mqtt::TOPIC]{};  ///< /faults
     char _topicCmd[TextBytes::Mqtt::TOPIC]{};
     char _topicReply[TextBytes::Mqtt::TOPIC]{};
+    bool _telemetryPullPending{false};
+    int32_t _telemetryPullAfter{0};
 #if defined(AUTOSTART_MQTT_DEBUG)
     char _topicCfg[TextBytes::Mqtt::TOPIC]{};
     char _topicPrg[TextBytes::Mqtt::TOPIC]{};
@@ -201,16 +213,19 @@ private:
     /// `fullErrHistory`: full/birth/status — кольцо истории; иначе только undelivered (edge).
     void captureStatusSnapshot_(StatusSnapshot& out, bool fullErrHistory) const;
 
-    bool publishProgramsHash_();
-    bool publishHwMapHash_();
-    bool publishTrigMapHash_();
-    bool publishProgramsBody_();
-    bool publishHwMapBody_();
-    bool publishTrigMapBody_();
+    bool publishCatalogReply_(PendingKind kind, const char* id);
     bool publishOnline_(bool on);
+    bool publishMeta_();
     bool publishEmptyRetain_(const char* topic);
     void tickBirth_(bool txOk, bool subReady, bool teleIdle);
     void tickSteady_(bool txOk, bool subReady, bool teleIdle);
+    void ingestTeleFromSnapshot_(const StatusSnapshot& snap, uint32_t nowMs);
+    void syncTeleAnchor_();
+    bool tryPublishErrPack_();
+    bool tryPublishTelePack_();
+    void markCatalogDirty_();
+    static void onQos1CompleteThunk(void* ctx, uint16_t packetId, bool acked);
+    void onQos1Complete_(uint16_t packetId, bool acked);
 
     bool validateArgs_(const MqttCommand& cmd, MqttCmdErr& errOut) const;
     void confirmLastErrDelivery_();
